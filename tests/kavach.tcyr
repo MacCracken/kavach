@@ -4394,6 +4394,35 @@ fn test_syscall_name_map_is_native() {
     assert_eq(security_syscall_name_to_nr("open"), _t_nr(2, 0 - 1), "open: x86-64 2; aarch64 has none");
     assert_eq(security_syscall_name_to_nr("fork"), _t_nr(57, 0 - 1), "fork: x86-64 57; aarch64 has none");
     assert_eq(security_syscall_name_to_nr("no_such_call"), 0 - 1, "an unknown name is -1");
+    assert_eq(security_syscall_name_to_nr(0), 0 - 1, "and so is no name");
+    # Every deny row that the map also names has one number in both.
+    var nums = _seccomp_deny_list();
+    var names = security_seccomp_deny_names();
+    var both = 0;
+    var i = 0;
+    while (i < vec_len(names)) {
+        var nr = security_syscall_name_to_nr(vec_get(names, i));
+        if (nr >= 0) {
+            both = both + 1;
+            assert_eq(nr, vec_get(nums, i), vec_get(names, i));
+        }
+        i = i + 1;
+    }
+    assert_eq(both, 2, "mount and umount2 are in both");
+    # Every row of the map is found under its own name.
+    var rows = 0;
+    var found = 0;
+    i = 0;
+    while (i < _SYSCALL_SLOTS) {
+        var name = load64(&_SYSCALL_TAB + i * 16);
+        if (name != 0) {
+            rows = rows + 1;
+            if (security_syscall_name_to_nr(name) == load64(&_SYSCALL_TAB + i * 16 + 8)) { found = found + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(rows, _t_nr(59, 49), "the map has a row for each call this architecture has");
+    assert_eq(found, rows, "and finds each");
     return 0;
 }
 
@@ -6325,15 +6354,32 @@ fn _t_kc_tdx(hex, len, p) {
     return kavach_attest_tdx_quote(_t_att_bytes(hex, len), len, p, _t_att_fill(64, 0xcc), 64, KC_NOW);
 }
 
-# 3.14.8: a quote is verified under a lock, since its scratch is one process's.
-var _T_AV_WRONG = 0;
+# 3.14.8: a quote is verified under a lock, since the parsed quote and what its check
+# keeps between steps are one process's. Each thread has its own quote, an SGX one that is
+# affirmed and a TDX one that is refused, so a check that reads the other thread's gives a
+# wrong answer. Before 3.14.10 both had the same quote, whose answer was mostly right.
+var _T_AV_RIGHT = 0;
 var _T_AV_POLICY = 0;
+var _T_AV_TD_POLICY = 0;
+
+# 1 when the quote of thread `which` gets its own verdict, with its own TCB status.
+fn _t_av_right(which) {
+    if (which == 0) {
+        var ok = _t_kc_sgx(KC_SGX_HEX, KC_SGX_LEN, _T_AV_POLICY);
+        if (_t_att_trust(ok) != KAVACH_TRUST_AFFIRMING) { return 0; }
+        if (AttestationResult_tcb_status(ok) != KAVACH_TCB_UP_TO_DATE) { return 0; }
+        return _t_att_why(ok, "verified; TCB UpToDate, QE UpToDate");
+    }
+    var old = _t_kc_tdx(KC_TDX_COMP_OLD_HEX, KC_TDX_COMP_OLD_LEN, _T_AV_TD_POLICY);
+    if (_t_att_trust(old) != KAVACH_TRUST_CONTRAINDICATED) { return 0; }
+    if (AttestationResult_tcb_status(old) != KAVACH_TCB_OUT_OF_DATE) { return 0; }
+    return _t_att_why(old, "the platform's TCB status is not accepted");
+}
 
 fn _t_av_worker(which) {
     var i = 0;
     while (i < 12) {
-        var r = _t_kc_sgx(KC_SGX_HEX, KC_SGX_LEN, _T_AV_POLICY);
-        if (_t_att_trust(r) != KAVACH_TRUST_AFFIRMING) { atomic_fetch_add(&_T_AV_WRONG, 1); }
+        atomic_fetch_add(&_T_AV_RIGHT, _t_av_right(which));
         i = i + 1;
     }
     return 0;
@@ -6342,13 +6388,280 @@ fn _t_av_worker(which) {
 fn test_attest_verifies_on_two_threads() {
     test_group("attest_verifies_on_two_threads");
     _T_AV_POLICY = _t_kc_policy(0, KC_MRENCLAVE);
-    assert_eq(_t_att_trust(_t_kc_sgx(KC_SGX_HEX, KC_SGX_LEN, _T_AV_POLICY)), KAVACH_TRUST_AFFIRMING,
-      "the quote verifies alone");
+    _T_AV_TD_POLICY = _t_kc_policy(1, KC_MRTD);
+    assert_eq(_t_av_right(0) + _t_av_right(1), 2, "alone, one quote is affirmed and the other refused");
     var a = thread_create(&_t_av_worker, 0);
     var b = thread_create(&_t_av_worker, 1);
     thread_join(a);
     thread_join(b);
-    assert_eq(_T_AV_WRONG, 0, "and on two threads at once, every time");
+    assert_eq(_T_AV_RIGHT, 24, "and on two threads at once, twelve times each");
+    # Once a thread has started cyrius opens no scope, so a quote's arena is the heap's:
+    # it must be the one the last quote gave back (3.14.10).
+    var nonce = _t_att_fill(64, 0xcc);
+    var td = _T_AV_TD_POLICY;
+    var sq = _t_att_bytes(KC_SGX_HEX, KC_SGX_LEN);
+    var tq = _t_att_bytes(KC_TDX_HEX, KC_TDX_LEN);
+    var heap = alloc_used();
+    var r = kavach_attest_sgx_quote(sq, KC_SGX_LEN, _T_AV_POLICY, nonce, 64, KC_NOW);
+    assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "a quote after them verifies");
+    assert(alloc_used() - heap < 1024, "and leaves less than 1 KiB on the heap");
+    # Two, since the first takes the arena the SGX quote gave back.
+    heap = alloc_used();
+    r = kavach_attest_tdx_quote(tq, KC_TDX_LEN, td, nonce, 64, KC_NOW);
+    assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "so does a TDX quote");
+    r = kavach_attest_tdx_quote(tq, KC_TDX_LEN, td, nonce, 64, KC_NOW);
+    assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "and one after it");
+    assert(alloc_used() - heap < 2048, "and the two leave less than 2 KiB");
+    return 0;
+}
+
+# 3.14.10: what a quote's check takes from the freelist is given back with the check. A
+# caller's allocation scope, or the heap where there is none, pays for the result with its
+# strings and for the 40-byte records of two Allocators, so a scope may be small. Before
+# any group that starts a thread: cyrius opens no scope after one. The freelist counts its
+# live blocks in poison mode only.
+fn _t_qm_quote(tdx, q, policy, nonce) {
+    if (tdx == 1) { return kavach_attest_tdx_quote(q, KC_TDX_LEN, policy, nonce, 64, KC_NOW); }
+    return kavach_attest_sgx_quote(q, KC_SGX_LEN, policy, nonce, 64, KC_NOW);
+}
+
+fn _t_qm_kind(kind, tdx, q, p, nonce) {
+    var al = arena_allocator(1024);
+    var live = fl_live_count();
+    var heap = alloc_used();
+    alloc_push(al);
+    var scoped = _t_qm_quote(tdx, q, p, nonce);
+    var used = alloc_scope_used();
+    alloc_pop();
+    var beside = alloc_used() - heap;
+    var plain = _t_qm_quote(tdx, q, p, nonce);
+    var left = alloc_used() - heap;
+    var held = fl_live_count() - live;
+    assert_eq(_t_att_trust(scoped), KAVACH_TRUST_AFFIRMING, _t_lbl(kind, " verifies in a scope of 1 KiB"));
+    assert(used > 0 && used <= 1024, "which holds the result");
+    assert_eq(beside, 0, "and the heap beside it is not touched");
+    assert_eq(_t_att_trust(plain), KAVACH_TRUST_AFFIRMING, "with no scope it verifies too");
+    assert(left > 0 && left <= 1024, "and takes no more of the heap than 1 KiB");
+    assert_eq(held, 0, "every block it took from the freelist went back");
+    # No memory for the scratch, then none for the collateral's first JSON value.
+    fl_fail_after(0);
+    var none = _t_qm_quote(tdx, q, p, nonce);
+    fl_fail_after(2);
+    var json = _t_qm_quote(tdx, q, p, nonce);
+    fl_fail_after(0 - 1);
+    assert_eq(_t_att_trust(none), KAVACH_TRUST_CONTRAINDICATED, "with no memory for its scratch it is refused");
+    assert_eq(_t_att_why(none, "out of attestation scratch"), 1, "for that reason");
+    assert_eq(_t_att_trust(json), KAVACH_TRUST_CONTRAINDICATED, "and with none for the collateral");
+    assert_eq(fl_live_count(), live, "and what it took by then goes back as well");
+    return 0;
+}
+
+fn test_a_quote_gives_back_its_memory() {
+    test_group("a_quote_gives_back_its_memory");
+    assert_eq(_threads_active, 0, "no thread has started yet");
+    var nonce = _t_att_fill(64, 0xcc);
+    var sq = _t_att_bytes(KC_SGX_HEX, KC_SGX_LEN);
+    # The first quote of a program builds sigil's curve table, which stays.
+    _t_qm_quote(0, sq, _t_kc_policy(0, KC_MRENCLAVE), nonce);
+    fl_poison_enable();
+    _t_qm_kind("an SGX quote", 0, sq, _t_kc_policy(0, KC_MRENCLAVE), nonce);
+    _t_qm_kind("a TDX quote", 1, _t_att_bytes(KC_TDX_HEX, KC_TDX_LEN), _t_kc_policy(1, KC_MRTD), nonce);
+    # A check that cannot start reports no TCB status, whatever quote came before it.
+    var old = _t_att_bytes(KC_SGX_OLD_HEX, KC_SGX_OLD_LEN);
+    var pol = _t_kc_policy(0, KC_MRENCLAVE);
+    var first = _t_qm_quote(0, sq, pol, nonce);
+    assert_eq(AttestationResult_tcb_status(first), KAVACH_TCB_UP_TO_DATE, "a current platform's status is reported");
+    # The fifth allocation is the check's own Allocator, after the result, the scratch's
+    # Allocator and two hex strings.
+    var short = test_allocator();
+    test_allocator_fail_after(short, 4);
+    alloc_push(short);
+    var none = kavach_attest_sgx_quote(old, KC_SGX_OLD_LEN, pol, nonce, 64, KC_NOW);
+    alloc_pop();
+    assert_eq(test_allocator_alloc_count(short), 5, "with no memory for the check the next quote's stops there");
+    assert_eq(_t_att_why(none, "out of attestation scratch"), 1, "and says why");
+    assert_eq(AttestationResult_tcb_status(none), 0, "without the status of the quote before it");
+    assert_eq(kavach_collateral_platform_status() | kavach_collateral_module_status() | kavach_collateral_qe_status(), 0, "nor is one left to read");
+    var then = kavach_attest_sgx_quote(old, KC_SGX_OLD_LEN, pol, nonce, 64, KC_NOW);
+    assert_eq(AttestationResult_tcb_status(then), KAVACH_TCB_OUT_OF_DATE, "with memory it has its own");
+    # cyrius nests scopes sixteen deep. With no room for one more, the quote closes none of the
+    # caller's.
+    var deep = arena_allocator(262144);
+    while (alloc_push(deep) == 0) {}
+    var depth = _alloc_scope_n;
+    var under = kavach_attest_sgx_quote(old, KC_SGX_OLD_LEN, pol, nonce, 64, KC_NOW);
+    var after = _alloc_scope_n;
+    while (alloc_pop() == 0) {}
+    assert_eq(depth, 16, "sixteen scopes are open");
+    assert_eq(AttestationResult_tcb_status(under), KAVACH_TCB_OUT_OF_DATE, "a quote is verified under them");
+    assert_eq(after, 16, "and all sixteen are still open after it");
+    # The Allocator itself.
+    var held[8];
+    var live0 = fl_live_count();
+    var pool = _kc_pool_new(&held);
+    assert_eq(alloc_via(pool, 0) | alloc_via(pool, 0 - 8), 0, "it refuses a size that is none");
+    var a = alloc_via(pool, 24);
+    assert_eq(load64(a) | load64(a + 8) | load64(a + 16), 0, "a block is zeroed");
+    memcpy(a, "abcdefghijklmnopqrstuvw", 24);
+    var b = realloc_via(pool, a, 24, 48);
+    assert_eq(memeq(b, "abcdefghijklmnopqrstuvw", 24), 1, "a grown one has the old one's bytes");
+    assert_eq(load64(b + 24) | load64(b + 32) | load64(b + 40), 0, "and zeros after them");
+    var c = realloc_via(pool, b, 48, 8);
+    assert_eq(memeq(c, "abcdefgh", 8), 1, "a shrunk one the first of them");
+    assert_eq(load64(realloc_via(pool, 0, 16, 16)), 0, "and one grown from nothing is a new one");
+    free_via(pool, a);
+    fl_fail_after(0);
+    assert_eq(realloc_via(pool, c, 8, 16), 0, "with no memory it answers 0");
+    fl_fail_after(0 - 1);
+    assert_eq(fl_live_count(), live0 + 4, "all four are held");
+    reset_via(pool);
+    assert_eq(fl_live_count(), live0, "until they go back together");
+    assert_eq(load64(&held), 0, "and none is listed");
+    assert_eq(fl_poison_violations(), 0, "nothing wrote past a block or freed one twice");
+    fl_poison_disable();
+    return 0;
+}
+
+# 3.14.10: what a caller sets for a later exec is kept without growing. The nonce has one
+# place, and an image's name one for each name.
+fn test_what_a_caller_sets_is_kept_once() {
+    test_group("what_a_caller_sets_is_kept_once");
+    var sb = alloc(SANDBOX_SIZE);
+    var one = _t_att_fill(64, 0xcc);
+    var two = _t_att_fill(64, 0xdd);
+    var al = arena_allocator(4096);
+    fl_poison_enable();
+    var live = fl_live_count();
+    var heap = alloc_used();
+    var wrong = 0;
+    var i = 0;
+    while (i < 100) {
+        alloc_push(al);
+        sandbox_exec_set_attest_nonce(two, 64);
+        sandbox_exec_set_attest_nonce(one, 64);
+        var n = _attest_take_nonce(sb);
+        if (memeq(n, one, 64) == 0 || Sandbox_attest_nonce_len(sb) != 64) { wrong = wrong + 1; }
+        if ((i & 1) == 0) { sy_agnos_set_image(_t_lbl("example.org/even", ":1")); }
+        else { sy_agnos_set_image(_t_lbl("example.org/odd", ":1")); }
+        alloc_pop();
+        reset_via(al);
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "a hundred execs each take the nonce set last");
+    assert_eq(alloc_used(), heap, "and leave nothing on the heap");
+    assert_eq(fl_live_count(), live + 2, "and two image names, however often they were set");
+
+    # A shorter nonce after a longer one, and none after it.
+    assert_eq(sandbox_exec_set_attest_nonce(two, 3), 0, "a nonce of three bytes is taken");
+    memset(two, 0, 3);
+    var n3 = _attest_take_nonce(sb);
+    assert_eq(Sandbox_attest_nonce_len(sb), 3, "with its own length");
+    assert_eq(load8(n3) == 0xdd && load8(n3 + 1) == 0xdd && load8(n3 + 2) == 0xdd, 1, "as it was when it was set");
+    sandbox_exec_set_attest_nonce(one, 64);
+    _attest_take_nonce(sb);
+    assert_eq(load8(n3), 0xdd, "and a later one is not written over it");
+    var own = _attest_take_nonce(sb);
+    assert_eq(Sandbox_attest_nonce_len(sb), 32, "the exec after it draws 32 bytes");
+    assert_eq(memeq(own, one, 32), 0, "of its own");
+    assert_eq(memeq(own, _attest_take_nonce(sb), 32), 0, "and the next one others");
+    # An exec with no memory for its nonce fails, and leaves the caller's to the next.
+    sandbox_exec_set_attest_nonce(one, 64);
+    alloc_push(arena_allocator(32));
+    var got = _attest_take_nonce(sb);
+    alloc_pop();
+    assert_eq(got, 0, "with no memory for it an exec has no nonce");
+    got = _attest_take_nonce(sb);
+    assert_eq(memeq(got, one, 64), 1, "and the next takes the one that was set");
+
+    # The image: what a set returns can be set again, and stays what it was.
+    sy_agnos_set_image("example.org/a:1");
+    var a = sy_agnos_set_image("example.org/b:2");
+    var b = sy_agnos_set_image("example.org/c:3");
+    assert_eq(streq(a, "example.org/a:1"), 1, "the name before is returned");
+    assert_eq(streq(b, "example.org/b:2"), 1, "and the one after it");
+    fl_fail_after(0);
+    sy_agnos_set_image(a);
+    assert_eq(sy_agnos_image(), a, "a name set before needs no memory to be set again");
+    sy_agnos_set_image("example.org/d:4");
+    fl_fail_after(0 - 1);
+    assert_eq(streq(sy_agnos_image(), ""), 1, "a new one does, and without it no image is left to run");
+    assert_eq(streq(a, "example.org/a:1"), 1, "nothing wrote over the first");
+    sy_agnos_set_image(0);
+    assert_eq(streq(sy_agnos_image(), SY_AGNOS_DEFAULT_IMAGE), 1, "0 is the default image again");
+    assert_eq(poison_sweep() | fl_poison_violations(), 0, "no name was written past its block");
+    fl_poison_disable();
+    return 0;
+}
+
+# 3.14.10: what is built once, or set by one thread for another, is behind a lock. Each
+# is called on a second thread while this one holds its lock: it must not come back.
+var _T_WF_AT = 0;
+var _T_WF_FP = 0;
+
+fn _t_wf_worker(arg) {
+    atomic_store(&_T_WF_AT, 1);
+    fncall0(_T_WF_FP);
+    atomic_store(&_T_WF_AT, 2);
+    return 0;
+}
+
+fn _t_wf_start(lock, fp) {
+    _T_WF_FP = fp;
+    atomic_store(&_T_WF_AT, 0);
+    mutex_lock(lock);
+    var t = thread_create(&_t_wf_worker, 0);
+    while (atomic_load(&_T_WF_AT) == 0) { kv_sleep_ms(1); }
+    kv_sleep_ms(200);
+    return t;
+}
+
+# 1 when `fp` waited for `lock` and came back once it was free.
+fn _t_waits_for(lock, fp) {
+    var t = _t_wf_start(lock, fp);
+    var at = atomic_load(&_T_WF_AT);
+    mutex_unlock(lock);
+    thread_join(t);
+    if (at == 1 && atomic_load(&_T_WF_AT) == 2) { return 1; }
+    return 0;
+}
+
+fn _t_wf_set_nonce() { return sandbox_exec_set_attest_nonce("a nonce!", 8); }
+fn _t_wf_take_nonce() { return _attest_take_nonce(alloc(SANDBOX_SIZE)); }
+fn _t_wf_set_image() { return sy_agnos_set_image("example.org/a:1"); }
+fn _t_wf_sgx() { return kavach_attest_sgx_quote(0, 0, _T_AV_POLICY, _T_AV_POLICY, 8, KC_NOW); }
+fn _t_wf_tdx() { return kavach_attest_tdx_quote(0, 0, _T_AV_POLICY, _T_AV_POLICY, 8, KC_NOW); }
+var _T_WF_CHAIN = 0;
+fn _t_wf_record() { return audit_chain_record(_T_WF_CHAIN, "wait", "for the lock"); }
+
+fn test_shared_state_is_behind_its_lock() {
+    test_group("shared_state_is_behind_its_lock");
+    var kept = _cg_automaton();
+    _cg_ac = 0;
+    assert_eq(_t_waits_for(&_cg_ac_lock, &_cg_automaton), 1, "the scanner's automaton is built under its lock");
+    assert_eq(_cg_ac, kept, "in the storage it had");
+    assert_eq(_t_waits_for(&_cg_ac_lock, &_cg_automaton), 0, "and once built it is read without it");
+    # Two threads that both found it missing: the second must take the first's, which a
+    # search may be reading already, and not build it again.
+    _cg_ac = 0;
+    var t = _t_wf_start(&_cg_ac_lock, &_cg_automaton);
+    _cg_ac = &_T_WF_AT;
+    mutex_unlock(&_cg_ac_lock);
+    thread_join(t);
+    assert_eq(_cg_ac, &_T_WF_AT, "and once built it is not built again");
+    _cg_ac = kept;
+    assert_eq(_t_waits_for(&_attest_next_nonce_lock, &_t_wf_set_nonce), 1, "a nonce is set under its lock");
+    assert_eq(_t_waits_for(&_attest_next_nonce_lock, &_t_wf_take_nonce), 1, "and taken under it");
+    assert_eq(_attest_next_nonce_len, 0, "once");
+    assert_eq(_t_waits_for(&_attest_verify_lock, &_t_wf_sgx), 1, "an SGX quote waits for the lock on the parsed quote");
+    assert_eq(_t_waits_for(&_attest_verify_lock, &_t_wf_tdx), 1, "and so does a TDX quote");
+    assert_eq(_t_waits_for(&_sy_agnos_names_lock, &_t_wf_set_image), 1, "an image's name is kept under its lock");
+    sy_agnos_set_image(0);
+    var log = "/tmp/kavach-test-lock.audit";
+    kv_unlink(log);
+    _T_WF_CHAIN = audit_chain_open(log, "lock-key", 8);
+    assert_eq(_t_waits_for(kavach_lock_cell(_T_WF_CHAIN + 40), &_t_wf_record), 1, "a record is made under its chain's lock");
+    assert_eq(AuditChain_next_serial(_T_WF_CHAIN), 2, "once");
+    kv_unlink(log);
     return 0;
 }
 
@@ -6601,10 +6914,8 @@ fn test_attest_tdx_with_collateral() {
     test_group("attest_tdx_with_collateral");
     var p = _t_kc_policy(1, KC_MRTD);
     var raw = _t_att_bytes(KC_TDX_HEX, KC_TDX_LEN);
-    var probe[256];
-    assert_eq(tdx_quote_parse(raw, KC_TDX_LEN, &probe), 0, "sigil alone refuses a quote in Intel's layout (the type-6 wrapper)");
     var r = _t_kc_tdx(KC_TDX_HEX, KC_TDX_LEN, p);
-    assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "kavach parses it without the wrapper's header and affirms it");
+    assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "a quote in Intel's layout (the type-6 wrapper) is affirmed");
     assert_eq(_t_att_why(r, "verified; TCB UpToDate, TDX module UpToDate, QE UpToDate"), 1, "naming the module's status too");
     assert_eq(streq(AttestationResult_measurement_hex(r), KC_MRTD), 1, "MRTD reported");
     r = kavach_attest_quote(KavachBackend.TDX, raw, KC_TDX_LEN, p, _t_att_fill(64, 0xcc), 64, KC_NOW);
@@ -6616,7 +6927,15 @@ fn test_attest_tdx_with_collateral() {
     assert_eq(_t_att_why(r, "the quote does not verify to the policy's root"), 1, "a changed QE report under the wrapper breaks its signature");
     store8(t + 636 + 128, 7);
     r = kavach_attest_tdx_quote(t, KC_TDX_LEN, p, _t_att_fill(64, 0xcc), 64, KC_NOW);
-    assert_eq(_t_att_why(r, "the quote does not parse"), 1, "certification data of another type is not unwrapped");
+    assert_eq(_t_att_why(r, "the quote does not parse"), 1, "certification data of another type does not parse");
+    # The layout sigil read through 3.13.15, which no TD produces: the QE report
+    # straight after the attestation key, without the wrapper's six bytes.
+    var flat = alloc(KC_TDX_LEN - 6);
+    memcpy(flat, raw, 636 + 128);
+    memcpy(flat + 636 + 128, raw + 636 + 128 + 6, KC_TDX_LEN - 636 - 128 - 6);
+    store32(flat + 632, load32(raw + 632) - 6);
+    r = kavach_attest_tdx_quote(flat, KC_TDX_LEN - 6, p, _t_att_fill(64, 0xcc), 64, KC_NOW);
+    assert_eq(_t_att_why(r, "the quote does not parse"), 1, "nor does a quote without the wrapper");
 
     r = _t_kc_tdx(KC_TDX_DEBUG_HEX, KC_TDX_DEBUG_LEN, p);
     assert_eq(_t_att_why(r, "debug guest"), 1, "a debug TD is refused by default");
@@ -6642,6 +6961,90 @@ fn test_attest_tdx_with_collateral() {
     assert_eq(_t_att_why(r, "the TCB info is not for this kind of quote"), 1, "SGX TCB info does not clear a TD");
     r = _t_kc_tdx(KC_TDX_HEX, KC_TDX_LEN, _t_kc_with(1, _t_kc_swap(_t_kc_coll(1), 2, KC_QE_IDENTITY_HEX, KC_QE_IDENTITY_LEN)));
     assert_eq(_t_att_why(r, "the QE identity is not for this kind of quote"), 1, "nor does the SGX QE identity");
+    return 0;
+}
+
+# 3.14.10: quote v5, which a body descriptor opens (type and size), with a TD 1.0
+# report, a TD 1.5 one or the extended one. The last two carry TEE_TCB_SVN2, the TDX
+# TCB the platform runs now, and MRSERVICETD.
+fn test_attest_tdx_quote_v5() {
+    test_group("attest_tdx_quote_v5");
+    var p = _t_kc_policy(1, KC_MRTD);
+    var both = "verified; TCB UpToDate, TDX module UpToDate, QE UpToDate; now TCB UpToDate, TDX module UpToDate";
+    var r = _t_kc_tdx(KC_TDX5_HEX, KC_TDX5_LEN, p);
+    assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "a v5 quote with a TD 1.0 report is affirmed");
+    assert_eq(_t_att_why(r, "verified; TCB UpToDate, TDX module UpToDate, QE UpToDate"), 1, "by one TCB: it names no other");
+    assert_eq(streq(AttestationResult_measurement_hex(r), KC_MRTD), 1, "MRTD reported");
+    r = _t_kc_tdx(KC_TDX5_TD15_HEX, KC_TDX5_TD15_LEN, p);
+    assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "one with a TD 1.5 report is affirmed");
+    assert_eq(_t_att_why(r, both), 1, "by both its TCBs");
+    assert_eq(streq(AttestationResult_measurement_hex(r), KC_MRTD), 1, "MRTD reported");
+    r = _t_kc_tdx(KC_TDX5_TD15EX_HEX, KC_TDX5_TD15EX_LEN, p);
+    assert_eq(_t_att_why(r, both), 1, "and one with the extended report");
+    assert_eq(_t_att_trust(_t_kc_tdx(KC_TDX_HEX, KC_TDX_LEN, p)), KAVACH_TRUST_AFFIRMING, "a v4 quote after them");
+    assert_eq(_kc_now_platform_status() | _kc_now_module_status(), 0, "leaves no second TCB behind");
+
+    # What a policy checks in a v4 quote it checks in a v5 one.
+    r = _t_kc_tdx(KC_TDX5_DEBUG_HEX, KC_TDX5_DEBUG_LEN, p);
+    assert_eq(_t_att_why(r, "debug guest"), 1, "a debug TD is refused");
+    r = _t_kc_tdx(KC_TDX5_TD15_HEX, KC_TDX5_TD15_LEN, _t_kc_policy(1, ATT_TDX_MRTD));
+    assert_eq(_t_att_why(r, "measurement not in the allowlist"), 1, "an MRTD off the list is refused");
+    var rt = _t_kc_policy(1, KC_MRTD);
+    policy_attest_rtmr(rt, 3, ATT_TDX_MRTD);
+    r = _t_kc_tdx(KC_TDX5_TD15_HEX, KC_TDX5_TD15_LEN, rt);
+    assert_eq(_t_att_why(r, "RTMR3 not in the allowlist"), 1, "so is an RTMR");
+    r = kavach_attest_tdx_quote(_t_att_bytes(KC_TDX5_TD15_HEX, KC_TDX5_TD15_LEN), KC_TDX5_TD15_LEN, p,
+      _t_att_fill(64, 0xcd), 64, KC_NOW);
+    assert_eq(_t_att_why(r, "the report data does not carry the nonce"), 1, "so is a replay");
+
+    # The TCB at launch and the TCB now: each must be accepted.
+    r = _t_kc_tdx(KC_TDX5_NOW_MODULE_OLD_HEX, KC_TDX5_NOW_MODULE_OLD_LEN, p);
+    assert_eq(_t_att_why(r, "the TDX module's TCB status now is not accepted"), 1, "a module that is now OutOfDate is refused");
+    r = _t_kc_tdx(KC_TDX5_NOW_COMP_OLD_HEX, KC_TDX5_NOW_COMP_OLD_LEN, p);
+    assert_eq(_t_att_why(r, "the platform's TCB status now is not accepted"), 1, "so is a component");
+    assert_eq(AttestationResult_tcb_status(r), KAVACH_TCB_UP_TO_DATE, "whatever the TCB was at launch");
+    r = _t_kc_tdx(KC_TDX5_NOW_LOW_HEX, KC_TDX5_NOW_LOW_LEN, p);
+    assert_eq(_t_att_why(r, "the platform is now below every TCB level"), 1, "a component below every level is refused");
+    r = _t_kc_tdx(KC_TDX5_NOW_MODULE_2_HEX, KC_TDX5_NOW_MODULE_2_LEN, p);
+    assert_eq(_t_att_why(r, "the TCB info has no identity for this TDX module"), 1, "and a module Intel does not list");
+    r = _t_kc_tdx(KC_TDX5_LAUNCH_OLD_HEX, KC_TDX5_LAUNCH_OLD_LEN, p);
+    assert_eq(_t_att_why(r, "the platform's TCB status is not accepted"), 1, "a TD launched under an old TCB is refused, though the platform has moved on");
+    assert_eq(AttestationResult_tcb_status(r), KAVACH_TCB_OUT_OF_DATE, "with that status");
+    var old = _t_kc_policy(1, KC_MRTD);
+    policy_attest_accept_tcb(old, KAVACH_TCB_OUT_OF_DATE);
+    r = _t_kc_tdx(KC_TDX5_LAUNCH_OLD_HEX, KC_TDX5_LAUNCH_OLD_LEN, old);
+    assert_eq(_t_att_why(r, "verified; TCB OutOfDate, TDX module OutOfDate, QE UpToDate; now TCB UpToDate, TDX module UpToDate"), 1,
+      "a policy that accepts OutOfDate takes it, and the result names both");
+    r = _t_kc_tdx(KC_TDX5_NOW_MODULE_OLD_HEX, KC_TDX5_NOW_MODULE_OLD_LEN, old);
+    assert_eq(_t_att_why(r, "verified; TCB UpToDate, TDX module UpToDate, QE UpToDate; now TCB UpToDate, TDX module OutOfDate"), 1,
+      "the other way round too");
+    r = _t_kc_tdx(KC_TDX5_NOW_LOW_HEX, KC_TDX5_NOW_LOW_LEN, old);
+    assert_eq(_t_att_why(r, "the platform is now below every TCB level"), 1, "but not one below every level");
+
+    r = _t_kc_tdx(KC_TDX5_NOW_COMP_OLD_HEX, KC_TDX5_NOW_COMP_OLD_LEN,
+      _t_kc_with(1, _t_kc_swap(_t_kc_coll(1), 1, KC_TDX_TCB_INFO_SPOILT_HEX, KC_TDX_TCB_INFO_SPOILT_LEN)));
+    assert_eq(_t_att_why(r, "the TCB info does not parse"), 1, "nor on a level that does not parse");
+
+    # A service TD may act on the TD, and a policy cannot name one.
+    r = _t_kc_tdx(KC_TDX5_SERVICE_TD_HEX, KC_TDX5_SERVICE_TD_LEN, p);
+    assert_eq(_t_att_why(r, "the TD is bound to a service TD"), 1, "a TD bound to a service TD is refused, by MRSERVICETD's last byte");
+    r = _t_kc_tdx(KC_TDX5_SERVICE_TD_EX_HEX, KC_TDX5_SERVICE_TD_EX_LEN, p);
+    assert_eq(_t_att_why(r, "the TD is bound to a service TD"), 1, "and by its first, in the extended report");
+
+    # The descriptor is signed, and says how long the report is.
+    var raw = _t_att_bytes(KC_TDX5_TD15_HEX, KC_TDX5_TD15_LEN);
+    store8(raw + 48, 2);
+    r = kavach_attest_tdx_quote(raw, KC_TDX5_TD15_LEN, p, _t_att_fill(64, 0xcc), 64, KC_NOW);
+    assert_eq(_t_att_why(r, "the quote does not parse"), 1, "a TD 1.5 report called a TD 1.0 one does not parse");
+    var ex = _t_att_bytes(KC_TDX5_NOW_MODULE_OLD_HEX, KC_TDX5_NOW_MODULE_OLD_LEN);
+    store8(ex + 54 + 584, 3);
+    r = kavach_attest_tdx_quote(ex, KC_TDX5_NOW_MODULE_OLD_LEN, p, _t_att_fill(64, 0xcc), 64, KC_NOW);
+    assert_eq(_t_att_why(r, "the quote does not verify to the policy's root"), 1, "a TEE_TCB_SVN2 made newer breaks the signature");
+    var cut = KC_TDX5_TD15_LEN - 1;
+    r = kavach_attest_tdx_quote(_t_att_bytes(KC_TDX5_TD15_HEX, KC_TDX5_TD15_LEN), cut, p, _t_att_fill(64, 0xcc), 64, KC_NOW);
+    assert_eq(_t_att_why(r, "the quote does not parse"), 1, "a quote cut short does not parse");
+    r = kavach_attest_tdx_quote(_t_att_bytes(KC_TDX5_TD15_HEX, 640), 640, p, _t_att_fill(64, 0xcc), 64, KC_NOW);
+    assert_eq(_t_att_why(r, "the quote does not parse"), 1, "even inside its report");
     return 0;
 }
 
@@ -6753,6 +7156,14 @@ var _T_DQ_RTMR0 = "44c0197b39157fdd7a4dcc44767f9d6b0bb3977c7a8e347b8492f827fe9d9
 var _T_DQ_RTMR1 = "0084452c01668329d4bc06acdf58a7205c26743304509973949e5619bf81a6a7aea8c323c173019b3093d54e579e9378";
 var _T_DQ_RTMR2 = "d833feef2cd945148aa38ead2c53e9b7f138190aaaebfc551dccd829fc207aa3ba80b70870d7330733642e01d48c3132";
 var _T_DQ_TDX_NONCE = "9a9d48e7f6799642d3d1b34e1e5e1742d4bb02dd6ddd551862c1211d35c304f9eca3efdbb481601c163cf52493d6e44aed55d51ec39b7e518fadb92c2b523f20";
+var _T_DQ_TD15_MRTD = "273828c46252fcbdd8ad2dd907130222b03466d52a2911d70c1a5950895d6bd1ae451d382d5a9b1b4c0ed0e5ae9a3dbd";
+var _T_DQ_TD15_NONCE = "d2142b643598eb5fae2bc8529dd79a558b29f868ccbb6531cb28dab9dce47728";
+var _T_DQ_TD15EX_MRTD = "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70";
+var _T_DQ_TD15EX_RTMR0 = "0345d2a146eec673fb3861a4d88c5093ef0934b142884294377628cf09fb21bfa979acec61e79f925f5fccaad0827165";
+var _T_DQ_TD15EX_RTMR1 = "3484cd07ba093cede0938303617d6da58f3c6a895ddd5461b3bdd0b29f40e869d4c92642867b44bd3619451bd78ff2d0";
+var _T_DQ_TD15EX_RTMR2 = "83b7a9a35ed613c17a8b9d36a49f28b095f54daa78b328c93eef10ae3e21094c1411467e3371157c4cde5e0beb72dcb8";
+var _T_DQ_TD15EX_RTMR3 = "556d4986cae57e7e3756b6471e4951be6f5f1b4e70942c72325223d6af239da90f1484eeb627727e6d2c0755393b5fdf";
+var _T_DQ_TD15EX_NONCE = "2945321c99222c3622a14cf7feaab073e799be14b5f3e73cd2e6cad64e5f062463ad204f33f0a39e47d098330db88ca5b5d0a7afce540dfe4c4fe4a377190731";
 var _T_DQ_2025_06_20 = 1750377600;
 var _T_DQ_2026_10_10 = 1791590400;
 var _T_DQ_2026_03_01 = 1772323200;
@@ -6786,7 +7197,7 @@ fn test_attest_real_intel_quotes() {
     # The file is the quote and 70 zero bytes of the buffer it was captured in.
     # The quote's own length is the header, body and signature data: 4936.
     var tfile = tl;
-    if (tl >= 636) { tl = 636 + _attest_le32(tq + 632); }
+    if (tl >= 636) { tl = 636 + load32(tq + 632); }
     assert_eq(tl, 4936, "the TDX quote is 4936 bytes by its own length field");
     var sc = _t_dq_coll("tests/data/dcap-qvl/sgx_quote_collateral.json");
     var tc = _t_dq_coll("tests/data/dcap-qvl/tdx_quote_collateral.json");
@@ -6809,11 +7220,9 @@ fn test_attest_real_intel_quotes() {
     r = kavach_attest_sgx_quote(sq, sl, sp, "Hello, world!", 13, _T_DQ_2025_06_20 + 40 * 86400);
     assert_eq(_t_att_why(r, "a CRL is not current"), 1, "forty days on, Intel's collateral has expired");
 
-    # TDX, 2025-06-20: UpToDate throughout; sigil cannot parse it unwrapped.
+    # TDX, 2025-06-20: UpToDate throughout.
     var tn = _t_att_bytes(_T_DQ_TDX_NONCE, 64);
     var tp = _t_dq_policy(root, rl, 1, tc);
-    var probe[256];
-    assert_eq(tdx_quote_parse(tq, tl, &probe), 0, "sigil 3.13.15 refuses Intel's TDX quote as it is");
     r = kavach_attest_tdx_quote(tq, tl, tp, tn, 64, _T_DQ_2025_06_20);
     assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "a real TD on a current platform is affirmed: through 3.14.1 it did not parse");
     assert_eq(_t_att_why(r, "verified; TCB UpToDate, TDX module UpToDate, QE UpToDate"), 1, "with Intel's statuses");
@@ -6830,6 +7239,45 @@ fn test_attest_real_intel_quotes() {
     policy_attest_accept_tcb(lp, KAVACH_TCB_OUT_OF_DATE);
     r = kavach_attest_tdx_quote(tq, tl, lp, tn, 64, _T_DQ_2026_10_10);
     assert_eq(_t_att_why(r, "verified; TCB OutOfDate, TDX module OutOfDate, QE UpToDate"), 1, "a policy may accept it, by name");
+
+    # Quote v5, from two real TDs (3.14.10). The TD 1.5 one was launched under SVN 7
+    # of its TDX module (TEE_TCB_SVN 07 01 03) and its platform runs 13 now (0d 01 03);
+    # it extended no RTMR, so all four are zero. The extended one goes with the
+    # collateral of 2026-10-08.
+    var fl = 0;
+    var fq = _t_read_all("tests/data/dcap-qvl/tdx_quote_outdated", &fl);
+    assert_eq(fl, 5006, "the TD 1.5 quote is read");
+    var el = 0;
+    var eq = _t_read_all("tests/data/dcap-qvl/tdx_quote_td15ex", &el);
+    assert_eq(el, 5247, "and the extended one");
+    if (fl != 5006 || el != 5247) { return 0; }
+    var zero = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    var fp = policy_new();
+    policy_attest_root(fp, root, rl);
+    policy_attest_collateral(fp, tc_other);
+    policy_attest_allow(fp, _T_DQ_TD15_MRTD);
+    policy_attest_rtmr(fp, 0, zero);
+    policy_attest_rtmr(fp, 1, zero);
+    policy_attest_rtmr(fp, 2, zero);
+    var fn32 = _t_att_bytes(_T_DQ_TD15_NONCE, 32);
+    r = kavach_attest_tdx_quote(fq, fl, fp, fn32, 32, _T_DQ_2026_03_01);
+    assert_eq(streq(AttestationResult_measurement_hex(r), _T_DQ_TD15_MRTD), 1, "a real TD 1.5 quote verifies to Intel's root");
+    assert_eq(_t_att_why(r, "the platform is below every TCB level"), 1,
+      "and Intel's collateral refuses its platform, whose eighth SGX component is 3 where every level wants 5");
+    var ep = policy_new();
+    policy_attest_root(ep, root, rl);
+    policy_attest_collateral(ep, tc_late);
+    policy_attest_allow(ep, _T_DQ_TD15EX_MRTD);
+    policy_attest_rtmr(ep, 0, _T_DQ_TD15EX_RTMR0);
+    policy_attest_rtmr(ep, 1, _T_DQ_TD15EX_RTMR1);
+    policy_attest_rtmr(ep, 2, _T_DQ_TD15EX_RTMR2);
+    policy_attest_rtmr(ep, 3, _T_DQ_TD15EX_RTMR3);
+    var en = _t_att_bytes(_T_DQ_TD15EX_NONCE, 64);
+    r = kavach_attest_tdx_quote(eq, el, ep, en, 64, _T_DQ_2026_10_10);
+    assert_eq(_t_att_trust(r), KAVACH_TRUST_AFFIRMING, "a real TD on a current platform with the extended report is affirmed");
+    assert_eq(_t_att_why(r, "verified; TCB UpToDate, TDX module UpToDate, QE UpToDate; now TCB UpToDate, TDX module UpToDate"), 1,
+      "by both its TCBs");
+    assert_eq(streq(AttestationResult_measurement_hex(r), _T_DQ_TD15EX_MRTD), 1, "MRTD reported");
 
     # Another platform's collateral, and Intel's collateral against the wrong root.
     r = kavach_attest_tdx_quote(tq, tl, _t_dq_policy(root, rl, 1, tc_other), tn, 64, _T_DQ_2026_03_01);
@@ -7511,6 +7959,60 @@ fn test_concurrent_runs_keep_their_own_results() {
     assert_eq(broken, 0, "and each links to the one before it");
     audit_chain_close(_T_AC_CHAIN);
     sys_unlink(log);
+    return 0;
+}
+
+# ---- a child forked while another thread allocates (3.14.10) ----------------
+#
+# fork copies the calling thread alone. A thread inside `alloc` at that moment left
+# the allocator's lock held in the child for good, and joining a cgroup allocates
+# the file's name there. The holder here is that thread, with the lock held for
+# long enough that every fork meets it. A fork that waits for the lock finds the
+# holder done with it (2).
+var _T_FA_HELD = 0;
+
+fn _t_fa_holder(ms) {
+    alloc_fork_prepare();
+    atomic_store(&_T_FA_HELD, 1);
+    kv_sleep_ms(ms);
+    atomic_store(&_T_FA_HELD, 2);
+    alloc_fork_release();
+    return 0;
+}
+
+fn test_a_child_forked_beside_an_allocation_runs() {
+    test_group("a_child_forked_beside_an_allocation_runs");
+    #ifndef CYRIUS_TARGET_AGNOS
+    var cg = _t_unique_tmp_path("/tmp/kavach-t-fork-cg-");
+    sys_mkdir(cg, 0x1C0);
+    var procs = _cgroup_file(cg, "cgroup.procs");
+    var holder = thread_create(&_t_fa_holder, 100);
+    while (atomic_load(&_T_FA_HELD) == 0) { kv_sleep_ms(1); }
+    # Nothing here may allocate until the holder is joined.
+    var pid = kv_fork();
+    if (pid == 0) {
+        if (_spawn_cgroup_join(cg) != 0) { sys_exit(1); }
+        sys_exit(0);
+    }
+    var held = atomic_load(&_T_FA_HELD);
+    thread_join(holder);
+    assert_eq(held, 2, "the fork waits for the other thread's allocation");
+    assert(pid > 0, "the fork is made");
+    var st[4];
+    store32(&st, 0);
+    var late = _confine_reap(pid, &st, 0, mono_now_ns() / 1000000 + 5000);
+    assert_eq(late, 0, "the child is not held at its own first allocation");
+    assert_eq(load32(&st), 0, "and it joined its cgroup");
+    var buf[32];
+    var want[32];
+    memset(&buf, 0, 32);
+    memset(&want, 0, 32);
+    file_read_all(procs, &buf, 31);
+    fmt_int_buf(pid, &want);
+    assert(streq(&buf, &want), "as itself, by its own pid");
+    sys_unlink(procs);
+    sys_rmdir(cg);
+    #endif
     return 0;
 }
 
@@ -9248,16 +9750,23 @@ fn test_oci_payload_observes_the_filter() {
       "the kernel reports a filter on the payload");
     assert(cstr_contains(ExecResult_stdout(st), "NoNewPrivs:\t1") == 1, "and no_new_privs");
 
-    # A read-only rootfs holds against a call no filter can name here. The control
-    # is the direct create, which must fail for the same reason as the clone.
+    # A read-only rootfs holds against open_tree_attr. Whether the filter names that
+    # call depends on the runtime's libseccomp: 2.6.0 (under runc 1.5.2) does not know
+    # it and skips the row, so the capability holds it; 2.6.2 (under runc 1.6.1) does,
+    # and the payload dies there by SIGSYS. The control is the direct create, which
+    # must fail for the same reason as the clone.
     var ropol = policy_basic();
     SandboxPolicy_set_read_only_rootfs(ropol, 1);
     var ro = _t_oci_run(ropol, root, 2);
     var roout = ExecResult_stdout(ro);
-    assert_eq(ExecResult_exit_code(ro), 0, "the write-through probe ran");
+    var named = 0;
+    if (ExecResult_exit_code(ro) == 159) { named = 1; }           # 128 + SIGSYS
+    assert_eq(ExecResult_exit_code(ro), named * 159, "the write-through probe ran, to its end or to a SIGSYS");
     assert(_t_has_line(roout, "direct -30") == 1, "a direct create reads EROFS");
     assert_eq(cstr_contains(roout, "through"), 0, "open_tree_attr gave no writable clone");
-    if (_t_has_line(roout, "cloned -38") == 0) {
+    if (named == 1) {
+        assert_eq(cstr_contains(roout, "cloned"), 0, "the filter ended the probe at the call");
+    } elif (_t_has_line(roout, "cloned -38") == 0) {
         assert(_t_has_line(roout, "cloned -1") == 1, "it read EPERM, for want of CAP_SYS_ADMIN");
     }
 
@@ -9272,10 +9781,10 @@ fn test_oci_payload_observes_the_filter() {
         str_builder_add_cstr(sb, vec_get(names, i));
         str_builder_add_cstr(sb, " 31");
         # ⚠ A runtime resolves a name through libseccomp and skips one it does not
-        # know, silently. runc 1.5.2 with libseccomp 2.6.0 does not know this one
-        # (Linux 6.15), so here it is held by the capability, as asserted above,
-        # and not by the filter. A libseccomp that learns it makes this line 31.
-        if (streq(vec_get(names, i), "open_tree_attr") == 1) {
+        # know, silently. libseccomp 2.6.0 does not know this one (Linux 6.15), so
+        # there it is held by the capability, as asserted above, and not by the
+        # filter. Where the probe above died at the call, this one must too.
+        if (named == 0 && streq(vec_get(names, i), "open_tree_attr") == 1) {
             if (_t_has_line(out, "deny open_tree_attr 0") == 1) {
                 assert_eq(1, 1, "open_tree_attr: this runtime cannot deny it");
                 i = i + 1;
@@ -11313,6 +11822,256 @@ fn test_wasm_stdin_does_not_deadlock() {
     return 0;
 }
 
+# 3.14.10: `cstr_contains` goes through the stdlib's search, which reads a word at a
+# time. Against a search written here, over every offset, length and near miss that two
+# words' worth of text has.
+fn _t_contains_by_hand(h, hn, nd, nn) {
+    var i = 0;
+    while (i + nn <= hn) {
+        var j = 0;
+        while (j < nn && load8(h + i + j) == load8(nd + j)) { j = j + 1; }
+        if (j == nn) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn test_cstr_contains() {
+    test_group("cstr_contains");
+    assert_eq(cstr_contains("abc", ""), 1, "an empty needle is found");
+    assert_eq(cstr_contains("", ""), 1, "in an empty text too");
+    assert_eq(cstr_contains("", "a"), 0, "and nothing else is");
+    assert_eq(cstr_contains("ab", "abc"), 0, "nor a needle longer than the text");
+    assert_eq(cstr_contains("curl x | sh", "| sh"), 1, "a needle at the end");
+    assert_eq(cstr_contains("curl x | s", "| sh"), 0, "or cut off by it");
+    assert_eq(cstr_contains("aaaaaaaaab", "aab"), 1, "a match starting inside a failed one");
+    assert_eq(cstr_contains("\xc3\xa9t\xc3\xa9", "\xa9t"), 1, "bytes above 127");
+    assert_eq(cstr_contains("Eval(", "eval("), 0, "case counts");
+    var text[32];
+    var needle[32];
+    var tried = 0;
+    var agree = 0;
+    var found = 0;
+    var off = 0;
+    while (off < 8) {
+        var hn = 1;
+        while (hn < 20) {
+            var nn = 1;
+            while (nn <= 9) {
+                # Two letters, drawn from the bits of a counter, so matches are common.
+                var bits = tried * 40503 + (tried >> 3);
+                var i = 0;
+                while (i < hn) { store8(&text + off + i, 97 + ((bits >> (i % 13)) & 1)); i = i + 1; }
+                store8(&text + off + hn, 0);
+                i = 0;
+                while (i < nn) { store8(&needle + i, 97 + ((bits >> ((i + 5) % 11)) & 1)); i = i + 1; }
+                store8(&needle + nn, 0);
+                var want = _t_contains_by_hand(&text + off, hn, &needle, nn);
+                if (cstr_contains(&text + off, &needle) == want) { agree = agree + 1; }
+                found = found + want;
+                tried = tried + 1;
+                nn = nn + 1;
+            }
+            hn = hn + 1;
+        }
+        off = off + 1;
+    }
+    assert_eq(tried, 1368, "every offset, text length and needle length");
+    assert_eq(agree, tried, "answers as a search by hand does");
+    assert(found > 200 && found < 1168, "with matches and misses among them");
+    return 0;
+}
+
+# 3.14.10: what kavach builds once and keeps outlives the allocator it was first asked
+# for under. First of all the groups, so that every table is asked for inside the
+# scope and none before it. After the scope its memory is taken back and written over;
+# through 3.14.9 the second half crashed, waited on a lock for ever, or read the bytes
+# written over a table.
+var _T_SCOPE_LOCK = 0;
+
+fn _t_scope_first_use(chain, policy) {
+    _seccomp_deny_list();
+    _seccomp_allow_list();
+    security_capability_names();
+    security_syscall_name_to_nr("read");
+    code_scan("ls -l", scan_result_new());
+    _oci_paths_json();
+    _ensure_default_ext_policy();
+    mutex_lock(kavach_lock_cell(&_T_SCOPE_LOCK));
+    mutex_unlock(kavach_lock_cell(&_T_SCOPE_LOCK));
+    audit_chain_record(chain, "in", "recorded inside the scope");
+    sy_agnos_set_image(_t_lbl("example.org/agnos", ":1"));
+    sandbox_exec_set_attest_nonce(_t_att_fill(64, 0xcc), 64);
+    return _t_att_trust(_t_kc_tdx(KC_TDX_HEX, KC_TDX_LEN, policy));
+}
+
+fn _t_scope_check(chain, policy) {
+    var deny = _seccomp_deny_list();
+    assert_eq(vec_len(deny), _t_nr(28, 27), "the deny list is whole");
+    assert_eq(vec_get(deny, 0), _t_nr(165, 40), "and begins with mount");
+    assert_eq(vec_get(deny, vec_len(deny) - 1), 467, "and ends with open_tree_attr");
+    var names = security_seccomp_deny_names();
+    assert_eq(vec_len(names), vec_len(deny), "its names line up");
+    assert_eq(streq(vec_get(names, 0), "mount"), 1, "from the first");
+    assert_eq(streq(vec_get(names, vec_len(names) - 1), "open_tree_attr"), 1, "to the last");
+    var allow = _seccomp_allow_list();
+    assert_eq(vec_len(allow), _t_nr(22, 20), "the allow list is whole");
+    assert_eq(vec_get(allow, 0), _t_nr(0, 63), "from read");
+    assert_eq(vec_get(allow, vec_len(allow) - 1), _t_nr(271, 73), "to ppoll");
+    var caps = security_capability_names();
+    assert_eq(vec_len(caps), 41, "every capability is named");
+    assert_eq(streq(vec_get(caps, 21), "CAP_SYS_ADMIN"), 1, "CAP_SYS_ADMIN is bit 21");
+    assert_eq(streq(vec_get(caps, 40), "CAP_CHECKPOINT_RESTORE"), 1, "and the last is 40");
+    assert_eq(security_syscall_name_to_nr("futex"), _t_nr(202, 98), "a syscall name maps to its number");
+    assert_eq(security_syscall_name_to_nr("no_such_call"), 0 - 1, "an unknown one to -1");
+    assert_eq(security_syscall_name_to_nr(0), 0 - 1, "and no name too");
+    var hit = scan_result_new();
+    code_scan("a = eval(x)", hit);
+    assert_eq(vec_len(ScanResult_findings(hit)), 1, "the code scanner finds an eval");
+    var none = scan_result_new();
+    code_scan("a = x", none);
+    assert_eq(vec_len(ScanResult_findings(none)), 0, "and nothing in clean text");
+    assert_eq(streq(_oci_paths_json(), _T_SCOPE_OCI_PATHS), 1, "an OCI spec masks the paths it did");
+    var gate = _ensure_default_ext_policy();
+    assert_eq(ExternalizationPolicy_enabled(gate), 1, "the default gate is on");
+    assert_eq(ExternalizationPolicy_max_artifact_size_bytes(gate), 52428800, "at 50 MiB");
+    assert_eq(ExternalizationPolicy_block_threshold(gate), Severity.CRITICAL, "blocks at critical");
+    assert_eq(ExternalizationPolicy_quarantine_threshold(gate), Severity.HIGH, "quarantines at high");
+    assert_eq(ExternalizationPolicy_redact_secrets(gate), 1, "and redacts secrets");
+    var m = kavach_lock_cell(&_T_SCOPE_LOCK);
+    assert_eq(mutex_trylock(m), 1, "a lock first taken in the scope is free");
+    mutex_unlock(m);
+    assert_eq(_t_att_trust(_t_kc_tdx(KC_TDX_HEX, KC_TDX_LEN, policy)), KAVACH_TRUST_AFFIRMING, "a quote verifies");
+    return 0;
+}
+
+# runc's masked and read-only paths, in the order `runc spec` writes them.
+var _T_SCOPE_OCI_PATHS = ",\"maskedPaths\":[\"/proc/acpi\",\"/proc/asound\",\"/proc/kcore\",\"/proc/keys\",\"/proc/latency_stats\",\"/proc/timer_list\",\"/proc/timer_stats\",\"/proc/sched_debug\",\"/sys/firmware\",\"/proc/scsi\"],\"readonlyPaths\":[\"/proc/bus\",\"/proc/fs\",\"/proc/irq\",\"/proc/sys\",\"/proc/sysrq-trigger\"]";
+
+fn test_caches_outlive_a_scope() {
+    test_group("caches_outlive_a_scope");
+    assert_eq(_SECCOMP_DENY | _SECCOMP_ALLOW | _SECURITY_CAP_NAMES | _syscall_map, 0, "no table has been asked for yet");
+    assert_eq(_cg_pats_cache | _cg_ac | _OCI_PATHS_JSON | _default_ext_policy, 0, "nor any of these");
+    var log = "/tmp/kavach-test-scope.audit";
+    kv_unlink(log);
+    var policy = _t_kc_policy(1, KC_MRTD);
+    var chain = audit_chain_open(log, "scope-key", 9);
+    var al = arena_allocator_growable(1048576);
+    assert_eq(alloc_push(al), 0, "the scope opens");
+    assert_eq(_t_scope_first_use(chain, policy), KAVACH_TRUST_AFFIRMING, "a quote verifies inside it");
+    var used = alloc_scope_used();
+    assert_eq(alloc_pop(), 0, "and closes");
+    reset_via(al);
+    var i = 0;
+    while (i < used + 65536) {
+        var b = alloc_via(al, 4096);
+        if (b != 0) { memset(b, 0x5a, 4096); }
+        i = i + 4096;
+    }
+    _t_scope_check(chain, policy);
+    # The chain's head, recorded inside the scope, links the next entry.
+    var next = audit_chain_record(chain, "out", "recorded after it");
+    assert_eq(KavachAuditEntry_serial(next), 2, "the chain goes on");
+    assert_eq(audit_entry_verify(next, "scope-key", 9), 1, "with an entry that verifies");
+    var n = 0;
+    var text = _t_read_all(log, &n);
+    store8(text + n, 0);
+    assert_eq(_t_count(text, _t_lbl(_t_lbl("\"prev_hmac\":\"", KavachAuditEntry_prev_hmac(next)), "\"")), 1, "linked to one entry");
+    assert_eq(_t_count(text, _t_lbl(_t_lbl("\"hmac\":\"", KavachAuditEntry_prev_hmac(next)), "\"")), 1, "the one made inside the scope");
+    var third = audit_chain_record(chain, "out", "and the next");
+    assert_eq(streq(KavachAuditEntry_prev_hmac(third), KavachAuditEntry_hmac(next)), 1, "and so on");
+    assert_eq(audit_entry_verify(next, "scope-key", 9), 1, "an entry handed out does not change with the chain's head");
+    kv_unlink(log);
+    assert(AUDIT_CHAIN_SIZE >= _AUDIT_CHAIN_OFF_HEAD + 65, "a chain has room for its head and the NUL");
+    reset_via(al);
+    alloc_push(al);
+    var reused = audit_chain_open(log, "scope-key", 9);
+    var words = vec_new();
+    vec_push(words, "he");
+    vec_push(words, "she");
+    var ac = ac_build(words);
+    var hits = ac_hits_new(ac);
+    alloc_pop();
+    assert_eq(strlen(AuditChain_last_hmac(reused)), 64, "which ends there in memory written over before");
+    ac_search(ac, "ushers", 6, hits);
+    assert_eq(load64(hits) == 2 && load64(hits + 8) == 1, 1, "and an automaton built in such memory finds its words");
+    kv_unlink(log);
+    # What a caller set inside the scope for a later exec: the container image, and the
+    # nonce its quote is to carry.
+    assert_eq(streq(sy_agnos_image(), "example.org/agnos:1"), 1, "an image named inside the scope is still the image");
+    var sb = alloc(SANDBOX_SIZE);
+    var nonce = _attest_take_nonce(sb);
+    assert_eq(Sandbox_attest_nonce_len(sb), 64, "the next exec takes the nonce set inside it");
+    assert_eq(memeq(nonce, _t_att_fill(64, 0xcc), 64), 1, "as it was set");
+    assert_eq(streq(sy_agnos_set_image(0), "example.org/agnos:1"), 1, "the previous image is returned as it was");
+    # The tables are the static ones, with room: an automaton that outgrew its storage
+    # would be built for each scan.
+    assert(_ac_bytes(_cg_master_patterns()) <= _CG_AC_MEM_SIZE, "the scanner's automaton fits its storage");
+    assert_eq(_cg_automaton(), &_CG_AC_MEM, "and lives in it");
+    assert_eq(_oci_paths_json(), &_OCI_PATHS_JSON_BUF, "as the OCI paths do");
+    # One that does not fit is built for the call, right all the same, and not kept.
+    var room = _CG_AC_MEM_SIZE;
+    var kept = _cg_ac;
+    _CG_AC_MEM_SIZE = _ac_bytes(_cg_master_patterns()) - 1;
+    _cg_ac = 0;
+    var own = _cg_automaton();
+    assert(own != &_CG_AC_MEM && own != 0, "a byte too little, and the automaton is the heap's");
+    alloc_push(arena_allocator(64));
+    var nowhere = ac_build(_cg_master_patterns());
+    alloc_pop();
+    assert_eq(nowhere, 0, "or none, with no memory for one");
+    assert_eq(_cg_ac, 0, "and not kept");
+    var hit = scan_result_new();
+    code_scan("a = eval(x)", hit);
+    assert_eq(vec_len(ScanResult_findings(hit)), 1, "it finds what the kept one does");
+    _CG_AC_MEM_SIZE = room;
+    _cg_ac = kept;
+    room = _OCI_PATHS_JSON_SIZE;
+    _OCI_PATHS_JSON_SIZE = strlen(_T_SCOPE_OCI_PATHS);
+    _OCI_PATHS_JSON = 0;
+    var paths = _oci_paths_json();
+    assert(paths != &_OCI_PATHS_JSON_BUF && streq(paths, _T_SCOPE_OCI_PATHS) == 1, "no room for the NUL, and the text is the heap's");
+    assert_eq(_OCI_PATHS_JSON, 0, "and not kept");
+    _OCI_PATHS_JSON_SIZE = room;
+    assert_eq(_oci_paths_json(), &_OCI_PATHS_JSON_BUF, "with room it is the static one again");
+    var slots[2048];
+    i = 0;
+    while (i < _SYSCALL_SLOTS) { store64(&slots + i * 16, "read"); i = i + 1; }
+    assert_eq(_syscall_slot(&slots, "write"), 0 - 1, "a full name table has no slot for one more");
+    var last = 0;
+    i = 0;
+    while (i < _SYSCALL_SLOTS) {
+        store64(&slots + i * 16, 0);
+        if (_syscall_slot(&slots, "write") == &slots + i * 16) { last = last + 1; }
+        store64(&slots + i * 16, "read");
+        i = i + 1;
+    }
+    assert_eq(last, 128, "and its last free one is found, wherever it is");
+    # A call this architecture does not have takes no row anywhere.
+    _syscall_map_row("no_such_call", 0 - 1, 0 - 1);
+    assert_eq(load64(_syscall_slot(&_SYSCALL_TAB, "no_such_call")), 0, "a call with no number here takes no slot");
+    assert_eq(_seccomp_deny_row(_SECCOMP_DENY_CAP, "no_such_call", 0 - 1, 0 - 1), _SECCOMP_DENY_CAP, "nor a row of the deny list");
+    assert_eq(_seccomp_allow_row(_SECCOMP_ALLOW_CAP, 0 - 1, 0 - 1), _SECCOMP_ALLOW_CAP, "nor one of the allow list");
+    # The kept table, full.
+    var whole[2048];
+    memcpy(&whole, &_SYSCALL_TAB, 2048);
+    memcpy(&_SYSCALL_TAB, &slots, 2048);
+    assert_eq(security_syscall_name_to_nr("write"), 0 - 1, "a name a full table does not have is unknown");
+    assert_eq(security_syscall_name_to_nr(0), 0 - 1, "and so is no name");
+    assert_eq(_syscall_map_row("write", 1, 64), 0 - 1, "and a row for it is refused");
+    memcpy(&_SYSCALL_TAB, &whole, 2048);
+    assert_eq(security_syscall_name_to_nr("write"), _t_nr(1, 64), "with its rows back it has it");
+    var tab[40];
+    assert_eq(_kv_tab_row(&tab, 2, 1, 7), 2, "a table's last row goes in");
+    assert_eq(load64(&tab + 32), 7, "where a vec's second is");
+    store64(&tab + 24, 0);
+    assert_eq(_kv_tab_row(&tab, 1, 1, 9), 2, "a row past the end is counted");
+    assert_eq(load64(&tab + 32), 7, "and not written");
+    assert_eq(_kv_tab_seal(&tab, 1, 2), 0, "a table that outgrew its storage is refused whole");
+    assert_eq(vec_len(_kv_tab_seal(&tab, 2, 2)), 2, "and one that fills it is not");
+    return 0;
+}
+
 fn main() {
     args_init();
     alloc_init();
@@ -11355,7 +12114,11 @@ fn main() {
             return assert_summary();
         }
     }
+    test_caches_outlive_a_scope();
+    test_a_quote_gives_back_its_memory();
+    test_what_a_caller_sets_is_kept_once();
     test_backend_parse();
+    test_cstr_contains();
     test_base_scores();
     test_score_labels();
     test_policy_presets();
@@ -11614,11 +12377,13 @@ fn main() {
     test_persistent_namespaces_are_opt_in_and_fail_closed();
     test_attest_sgx_accepts_with_collateral();
     test_attest_verifies_on_two_threads();
+    test_shared_state_is_behind_its_lock();
     test_attest_sgx_rejects();
     test_attest_tcb_statuses();
     test_attest_collateral_revocation();
     test_attest_collateral_signatures();
     test_attest_tdx_with_collateral();
+    test_attest_tdx_quote_v5();
     test_attest_tdx_rtmrs();
     test_attest_real_intel_quotes();
     test_attest_policy_fields();
@@ -11630,6 +12395,7 @@ fn main() {
     test_capture_payload_dies_with_kavach();
     test_results_keep_their_own_stderr();
     test_concurrent_runs_keep_their_own_results();
+    test_a_child_forked_beside_an_allocation_runs();
     test_results_carry_their_own_state();
     test_payload_stdin_is_empty_unless_asked();
     test_landlock_scopes_are_applied();
@@ -11660,4 +12426,6 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+# An exit status is one byte: 256 failures would read as none.
+if (exit_code > 255) { exit_code = 255; }
+syscall(SYS_EXIT, exit_code);

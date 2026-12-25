@@ -12,6 +12,14 @@ classification, credential proxy, HMAC-SHA256 audit chain — all in pure Cyrius
 
 ## Status
 
+**v3.14.10 — cyrius 6.7.24, TDX quote v5, tables that outlive an allocation scope, and a fork beside other threads.** The new
+toolchain's sigil reads Intel's TDX layout, so kavach's workaround for it is gone, and quote v5: a TD 1.5's quote has to clear
+Intel's collateral with both TCBs it names, the one at launch and the one the platform runs now. The tables kavach builds once
+(the seccomp lists, the syscall names, the code scanner's automaton) moved from the heap to static storage. A program that first
+used kavach inside a cyrius allocation scope and then reset it crashed on the next use, or waited on a lock for ever. And a
+confined payload with a cgroup limit, started while another thread was allocating, could hang before it ran; it no longer does.
+**2445** assertions green on x86-64, **1941** on aarch64 under qemu.
+
 **v3.14.9 — a capture stores its length.** The gate has read an artifact's true length since 3.11.7, but no capture set one,
 so a real payload's credential behind a NUL was released as PASS. It now blocks. Binary stdout, which the gate used to see
 only up to its first NUL, can now read QUARANTINE (CHANGELOG 3.14.9). **2241** assertions green on x86-64, **1737** on
@@ -67,9 +75,9 @@ identity and the PCK and root CRLs (`policy_attest_collateral`). A TD also has t
 so its kernel and command line are checked as well as its firmware (`policy_attest_rtmr`). Intel's
 sample from a real TDX platform is affirmed as UpToDate, and refused as OutOfDate against Intel's
 collateral sixteen months later. Through 3.14.1 kavach did not parse a real TDX quote at all:
-sigil 3.13.15 misses the type-6 certification data
-([issue](docs/development/issues/2026-11-02-sigil-tdx-quote-type6-wrapper.md)), so kavach now
-unwraps it. ⚠ **Breaking:** a policy that requires attestation needs the collateral, and for TDX
+sigil 3.13.15 missed the type-6 certification data
+([issue](docs/development/issues/archived/2026-11-02-sigil-tdx-quote-type6-wrapper.md)), so kavach
+unwrapped it itself until 3.14.10. ⚠ **Breaking:** a policy that requires attestation needs the collateral, and for TDX
 RTMR0 to RTMR2 pinned. runsc's and docker's own failures are diagnostics now rather than the
 payload's stderr. aarch64 gets namespaces and rootfs entry. **1415** assertions green on x86-64
 and **1324** on aarch64 under qemu; in an Ubuntu 26.04 rootfs, **1356** and **1270**.
@@ -367,12 +375,12 @@ for what's intentionally deferred.
 ## Build
 
 ```sh
-# Requires Cyrius 6.7.18 (pinned in cyrius.cyml). `cyrius` runs the
+# Requires Cyrius 6.7.24 (pinned in cyrius.cyml). `cyrius` runs the
 # pinned toolchain (`cyrius --version` prints the manifest pin), even
 # when the installed cycc is newer.
 
-# 1. Resolve deps — populates lib/ (gitignored) with the cc 6.7.18
-#    stdlib snapshot, which is also where sigil 3.13.15 comes from.
+# 1. Resolve deps — populates lib/ (gitignored) with the cc 6.7.24
+#    stdlib snapshot, which is also where sigil 3.14.9 comes from.
 #    `cyrius deps --locked` first checks the committed lock (CI does).
 cyrius deps
 
@@ -380,7 +388,7 @@ cyrius deps
 cyrius build src/main.cyr build/kavach
 ./build/kavach
 
-# Run the test suite (2241 assertions; run from the repository root,
+# Run the test suite (2445 assertions; run from the repository root,
 # since the real-Intel attestation vectors are read from tests/data/).
 cyrius test tests/kavach.tcyr
 
@@ -401,8 +409,8 @@ python3 scripts/check-bundles.py
 
 Dependencies (declared in [`cyrius.cyml`](cyrius.cyml)):
 - **Cyrius stdlib** — `alloc, args, assert, async, atomic, bayan, bench, chrono, ct, dynlib, fdlopen, fmt, fnptr, freelist, fs, hashmap, hashmap_fast, io, keccak, math, mmap, net, process, random, result, sakshi, sandhi, slice, str, string, syscalls, tagged, thread, thread_local, tls, vec` (resolved by `cyrius deps` into `lib/`, which is gitignored). `ct` / `keccak` / `thread` / `thread_local` are opt-in modules sigil needs; a missing one builds clean and SIGILLs at the first crypto call. `chrono` is also hand-included at the top of `src/util.cyr` (and in `tests/kavach.fcyr` + `tests/samay_integration.tcyr`), a guard from a cc 6.5.26–6.5.27 resolver bug that upstream fixed in 6.5.28 — see v3.11.14 and v3.12.6 in the [CHANGELOG](CHANGELOG.md).
-- **[sigil](https://github.com/MacCracken/sigil) 3.13.15** — SHA-256, HMAC-SHA256 (constant-time compare via the stdlib `ct` module). sigil comes from the pinned toolchain's stdlib snapshot (`tls` pulls it in), and `cyrius deps` will not let the `[deps.sigil]` artifact replace a stdlib leaf, so the pin is kept equal to the snapshot's sigil; a newer sigil arrives with a newer cyrius pin (v3.12.6). sigil 3.12.8 namespaced its error constructors `err_*` → `sigil_err_*`; kavach's own moved to `kavach_err_*` at v3.11.13. The agnosys dependency was dropped at 3.5.0 — kavach internalized the Linux security backends it used (Landlock/seccomp, MAC, Linux-audit) as `src/` modules; see v3.5.0 in the [CHANGELOG](CHANGELOG.md).
-- **[samay](https://github.com/MacCracken/samay) 1.5.1** + **[ai-hwaccel](https://github.com/MacCracken/ai-hwaccel) 2.5.6** — optional, behind the default-on `scheduler` feature, for the test-only scheduler bridge (`src/samay_bridge.cyr`, not in `[lib]`). Consumers of kavach do not inherit them.
+- **[sigil](https://github.com/MacCracken/sigil) 3.14.10** — SHA-256, HMAC-SHA256 (constant-time compare via the stdlib `ct` module). sigil comes from the pinned toolchain's stdlib snapshot (`tls` pulls it in), and `cyrius deps` will not let the `[deps.sigil]` artifact replace a stdlib leaf, so the build uses the snapshot's 3.14.9, which is the same code on every target kavach has (3.14.10 changes Windows builds); a newer sigil arrives with a newer cyrius pin (v3.12.6). sigil 3.12.8 namespaced its error constructors `err_*` → `sigil_err_*`; kavach's own moved to `kavach_err_*` at v3.11.13. The agnosys dependency was dropped at 3.5.0 — kavach internalized the Linux security backends it used (Landlock/seccomp, MAC, Linux-audit) as `src/` modules; see v3.5.0 in the [CHANGELOG](CHANGELOG.md).
+- **[samay](https://github.com/MacCracken/samay) 1.5.2** + **[ai-hwaccel](https://github.com/MacCracken/ai-hwaccel) 2.6.0** — optional, behind the default-on `scheduler` feature, for the test-only scheduler bridge (`src/samay_bridge.cyr`, not in `[lib]`). Consumers of kavach do not inherit them.
 
 ## Consume kavach as a library (v3.6.0+)
 
@@ -415,18 +423,19 @@ consumer's `cyrius.cyml`:
 [deps.kavach]
 git     = "https://github.com/MacCracken/kavach.git"
 path    = "../kavach"          # local sibling checkout (optional)
-tag     = "3.14.7"
+tag     = "3.14.10"
 modules = ["dist/kavach.cyr"]
 
 # OPTIONAL since 3.13.3 (cyrius 6.6.20): dist/kavach.deps is now the
 # compile-verified stdlib set, and `cyrius deps` vendors it and what it
 # includes, so a project that declares only [deps.kavach] builds and runs
-# the example below (checked at 3.13.3, at 3.14.0 on 6.7.9, and at 3.14.1
-# and 3.14.2 on 6.7.18, also in an Ubuntu 26.04 rootfs). Earlier releases needed kavach's
+# the example below (checked at 3.13.3, at 3.14.0 on 6.7.9, at 3.14.1 and
+# 3.14.2 on 6.7.18, also in an Ubuntu 26.04 rootfs, and at 3.14.10 on
+# 6.7.24). Earlier releases needed kavach's
 # transitive stdlib declared by hand, or cyrius refused to emit a binary
 # over undefined sakshi_span_* / thread_local_* / sandhi_server_* / async_*
 # / fdlopen_*. That list (kavach's [deps].stdlib minus the test-only
-# args/assert/bench) still builds on 6.7.18:
+# args/assert/bench) still builds on 6.7.24:
 [deps]
 stdlib = [
     "alloc", "async", "atomic", "bayan", "chrono", "ct", "dynlib", "fdlopen",
@@ -438,7 +447,7 @@ stdlib = [
 ```
 
 Then `cyrius deps` materializes the bundle as the consumer's
-`lib/kavach.cyr` and vendors the 16 leaves `dist/kavach.deps` lists, with
+`lib/kavach.cyr` and vendors the 20 leaves `dist/kavach.deps` lists, with
 the modules they include (`sys` among them), plus any stdlib above.
 **sigil** comes from the consumer's own toolchain snapshot: `tls` pulls
 `tls_native`, which includes `lib/sigil.cyr`, and `cyrius deps` keeps that

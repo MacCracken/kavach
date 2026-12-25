@@ -2,7 +2,7 @@
 
 > **Principle**: Security correctness first, then backend breadth, then performance. Every sandbox gets a number.
 
-This roadmap is **future-facing only** — shipped work lives in [CHANGELOG.md](../../CHANGELOG.md). Current release: **v3.14.9**. Toolchain pin: cc `6.7.18`; sigil `3.13.15` (the snapshot's — see CLAUDE.md hazard 4), samay `1.5.1`, ai-hwaccel `2.5.6` (agnosys dropped at v3.5.0 — its security backends are internalized). 3.14.0 to 3.14.2 went to the uutils exec fix, the `basic` filter's socket writes, the cyrius 6.7.9 and 6.7.18 moves, and the open fixes: Intel's attestation collateral, the TDX RTMRs, the runtimes' own diagnostics and aarch64 namespaces. 3.14.3 and 3.14.4 followed with what stiva and agnosai filed: real argv, seccomp and `no_new_privs` on the OCI backend, and the WASM capture. 3.14.5 to 3.14.7 bounded what a payload holds: the capability set and `/proc` masks on the OCI spec, `pivot_root` and the same set on the process path, and runc's `/proc` and `/sys` lists there too, with the capture buffer agnosai filed and the scoring of what each path applies. 3.14.8 closed the process-backend issue and agnosai's two: a landlock domain on every confined payload, kavach's own `/dev` in a rootfs, the capability bound with no rootfs, `sandbox_spawn` on an OCI sandbox through `runc run`, the network denied without a namespace with a TCP port list, and a run's result its own on any thread. 3.14.9 made a capture store its length, so the gate reads a real payload's stdout past a NUL. They came ahead of the SEV-SNP arc pinned as 3.14.x below; the arcs keep their numbers until they are re-pinned.
+This roadmap is **future-facing only** — shipped work lives in [CHANGELOG.md](../../CHANGELOG.md). Current release: **v3.14.10**. Toolchain pin: cc `6.7.24`; sigil `3.14.9` (the snapshot's; the manifest names `3.14.10`, see CLAUDE.md hazard 4), samay `1.5.2`, ai-hwaccel `2.6.0` (agnosys dropped at v3.5.0 — its security backends are internalized). 3.14.0 to 3.14.2 went to the uutils exec fix, the `basic` filter's socket writes, the cyrius 6.7.9 and 6.7.18 moves, and the open fixes: Intel's attestation collateral, the TDX RTMRs, the runtimes' own diagnostics and aarch64 namespaces. 3.14.3 and 3.14.4 followed with what stiva and agnosai filed: real argv, seccomp and `no_new_privs` on the OCI backend, and the WASM capture. 3.14.5 to 3.14.7 bounded what a payload holds: the capability set and `/proc` masks on the OCI spec, `pivot_root` and the same set on the process path, and runc's `/proc` and `/sys` lists there too, with the capture buffer agnosai filed and the scoring of what each path applies. 3.14.8 closed the process-backend issue and agnosai's two: a landlock domain on every confined payload, kavach's own `/dev` in a rootfs, the capability bound with no rootfs, `sandbox_spawn` on an OCI sandbox through `runc run`, the network denied without a namespace with a TCP port list, and a run's result its own on any thread. 3.14.9 made a capture store its length, so the gate reads a real payload's stdout past a NUL. 3.14.10 moved to cyrius 6.7.24, whose sigil reads Intel's TDX layout and quote v5, kept kavach's fixed tables out of a caller's allocation scope, and made its fork safe beside a thread that allocates. They came ahead of the SEV-SNP arc pinned as 3.14.x below; the arcs keep their numbers until they are re-pinned.
 
 **Every release below is pinned.** Each names what ships in it, in the order the principle sets. To
 move an item, edit this file; do not let it drift. **An arc also takes the open fixes in the code it
@@ -33,16 +33,48 @@ chroot, or proc/sys mounts.
 - [ ] **Takes along** Firecracker's capture, as in 3.13.2, with the payload's exit status brought
   out of the guest over the serial console or vsock; firecracker's own status is not it.
 
+## Unslotted — the identity surface (user ids and agent ids)
+
+Design: [ADR-012](../adr/012-user-and-agent-ids.md), **Proposed**. It comes from the operator's 2026-12-10 ruling that
+users and agents have separate ids, held in userland and enforced by kavach. Its open questions need the operator before
+code. **It needs a release ahead of 3.16**, whose gate has no id to name without it, and shakti's agnos backend
+([its ADR-012](https://github.com/MacCracken/shakti/blob/main/docs/adr/012-agnos-backend.md)) waits on it.
+
+- [ ] **Ids and signed records.** The kind and 16 bytes, the text form, the record, its sigil signature and revision, the
+  store. Two ids that differ only in kind never compare equal.
+- [ ] **Grants.** The capability table with its floors, `held` and `ask`, scopes, and an agent's mode as the stricter of
+  its own and its owner's. The table's agent floors are 3.16's `irreversible` default set: one table, not two.
+- [ ] **The channel protocol.** The request and reply records, the client (`[lib.identity]`) and the authority's handler,
+  with the Linux socketpair arm first so the suite runs on a host, then the agnos channel arm.
+- [ ] **Vouching.** A voucher may name only an id it created.
+- [ ] **The console confirmation.** The prompt, the code, the timeout, one at a time, and the refusal after three. This
+  is 3.17's token.
+- [ ] **Audit before answer.** The host's audit function, `fsync`ed first, and a denial when it fails.
+- [ ] **The stand-in host on agnos.** The authority and one shell in the `/bin/agnsh` slot, tested on the real kernel in
+  QEMU: an id survives no process, an inherited channel is refused, a dead authority refuses everything.
+- [ ] **Elevation**, `kavach_elevate_begin` and `_end`, for shakti.
+
+In other repos, once the surface exists:
+
+- daimon: durable agent ids in place of its counter, registration, and naming an agent in a check (its 2.6.x).
+- kybernet: an agnos build that hosts the authority.
+- t-ron: the id's text form as `agent_id`.
+- ark and agnova: call the check.
+- aethersafha: present the prompt on the desktop.
+- agnos: place two channel endowments in one child, so that a shell in a terminal window can have an id. To be filed when
+  the operator agrees.
+
 ## 3.16.x — Agent Injection Defense L4, phase 1: schema and shadow mode
 
 Design reference: [Agent Injection Defense](#agent-injection-defense--irreversible-action-gating-post-closed-beta)
-below. **Depends on** t-ron (L3) supplying the external-input-origin tag.
+below. **Depends on** t-ron (L3) supplying the external-input-origin tag, and on the identity surface above for the id a
+decision names.
 
 - [ ] The `irreversible` capability flag, with its default set.
 - [ ] The external-input-origin tag from t-ron as the gate input.
 - [ ] Shadow mode: log what would be blocked, enforce nothing.
 - [ ] **Decision:** the confirmation primitive (terminal-typed phrase, hardware key, or
-  out-of-band). 3.17 needs it.
+  out-of-band). 3.17 needs it. ADR-012 § 6 recommends a code typed at a prompt the requester cannot reach.
 
 ## 3.17.x — L4 phase 2: confirmation tokens and audit-only mode
 
@@ -103,12 +135,20 @@ release, with the payload's exit status brought out of the guest as 3.14 and 3.1
 - A confined payload holding CAP_SYS_ADMIN or CAP_PERFMON opens kavach's `/proc/<pid>/environ` through its landlock domain
   (measured in 3.14.8; `root` and signals stay refused). Trace it in the kernel's code, then refuse those two in a list with
   no rootfs, or say so where the list is read.
-- `concurrent_runs_keep_their_own_results` fails intermittently on aarch64 under qemu, at "nor its exit code": run alone, 8
-  of 40 runs on 3.14.8 and 7 of 40 on 3.14.9. The cross job can go red on it with nothing wrong in the change under test.
+- `concurrent_runs_keep_their_own_results` can hang on aarch64 under qemu, inside qemu: run alone on a busy machine, 7 of 40
+  runs on 3.14.10 and 2 of 40 on 3.14.9 (qemu 11.1.4). In a backtrace of a hung run, qemu's fork holds its mmap lock and waits
+  for its RCU lock, whose holder waits for a guest thread that waits for the mmap lock. The cross job can meet it with
+  nothing wrong in the change under test, so it stops a try after ten minutes and starts the suite again, twice at most. Worth
+  filing with qemu.
 - A binary path through the gate. Since 3.14.9 it reads all of a payload's stdout, and the code scanner's `command_injection`
   quarantines binary output it matches by chance (measured: random bytes and an XRGB gradient). mehman's stdout framebuffer
   is the first consumer to meet it. Needs a decision: a content type on the artifact, or a policy that takes binary past the
   text scanners and keeps the secret scan.
+- The five secret patterns the Rust version had and this one does not: AWS secret key, generic `api_key`, bearer token,
+  password assignment and e-mail (`src/scanning_secrets.cyr`'s header; ADR-004 § 9). They waited for a regex engine, and
+  the stdlib has one: `lib/regex.cyr`, linear time, over text already lowered; it has no lookaround, which the AWS pattern
+  used. Needs a decision first: each category withholds output the gate releases today, and an e-mail address or `password=`
+  in ordinary output is common.
 - MPTCP and SCTP connects get past landlock's TCP rights (measured on 7.2.14, ABI 10), which 3.14.8's network filter
   covers where it loads. Worth filing upstream, so landlock alone can hold a payload with no filter.
 - The rest of [Foreign Platform Containers](#foreign-platform-containers): Windows and macOS
@@ -163,30 +203,17 @@ Each entry carries **what it means**, **who owns the upstream work**, and **trig
 - **Trigger condition.** A machine with runsc. Then emit the filter with `SCMP_ACT_KILL` for gVisor, pass `--oci-seccomp`
   when the spec carries one, run a payload under it, and give the 5 back.
 
-### sigil: TDX quotes in Intel's layout, and quote v5
-
-- **What it means.** sigil 3.13.15's `tdx_quote_parse` reads no type-6 certification data, so it
-  refuses every TDX v4 quote a real TD produces. kavach unwraps it itself since 3.14.2
-  (`_attest_tdx_parse`). sigil also refuses quote v5, which newer QGS releases emit for TD 1.5
-  (dcap-qvl's `tdx_quote_outdated` and `tdx_quote_td15ex` are v5); kavach cannot verify those.
-- **Who owns it.** Upstream: sigil. Written up in
-  `docs/development/issues/2026-11-02-sigil-tdx-quote-type6-wrapper.md`, to be filed in sigil.
-- **Trigger condition.** A sigil release, reaching kavach through a cyrius pin (hazard 4), that
-  parses type 6 (then delete the unwrap in `_attest_tdx_parse`) and v5 (then add a v5 vector to
-  `test_attest_real_intel_quotes`).
-
 ### Stiva OCI backend
 
 - **What it means.** Today `backend_oci.cyr::_oci_runtime_path()` returns the first of `runc` / `crun` found in PATH. `src/backend_oci.cyr`'s header plans to prepend stiva when available, so the kavach OCI backend transparently uses stiva's hardened OCI runtime instead of upstream runc.
-- **Who owns it.** Upstream — the **stiva Cyrius port**, now live at **v3.0.0** (a synchronous single-node OCI runtime with a 19-verb `stiva` CLI: run/ps/stop/rm/inspect/images/…). What kavach's OCI backend needs, though, is stiva as a **runc-compatible OCI runtime** — the `stiva create/start/state/kill/delete` CLI over a bundle — which the port does **not** expose yet. The OCI state/bundle primitives (`parse_bundle` / `build_state` / `to_oci_status`) **are** ported (stiva `oci` module); the container lifecycle it drives (`start` = run the container) is the **stiva v3.0.x runtime-completion line** (blocking, over the ported sync core), with detached `run -d` specifically being stiva's v3.1 residue blocked on this issue's `sandbox_spawn`; a runc-compatible OCI-runtime CLI on top is not yet scoped in stiva's roadmap.
-- **Trigger condition.** stiva ships a stable OCI-runtime CLI (`stiva create/start/state/kill/delete` over a bundle — the runc drop-in) wrapping its v3.0.x lifecycle. Single-line addition to `_oci_runtime_path()` once it does. No upstream filing needed — stiva is a sibling repo, tracked in its own roadmap.
+- **Who owns it.** Upstream — the **stiva Cyrius port**, at **v3.2.0** (2026-11-06): a synchronous single-node OCI runtime whose CLI has 36 verbs (`run`, `run -d`, `ps`, `stop`, `rm`, `inspect`, `images`, …). What kavach's OCI backend needs is stiva as a **runc-compatible OCI runtime**: the `stiva create/start/state/kill/delete` CLI over a bundle. Of those five, 3.2.0 has only `kill`, and its roadmap does not plan the rest. The OCI state and bundle primitives (`parse_bundle` / `build_state` / `to_oci_status`) are in its `container` module.
+- **Trigger condition.** stiva ships a stable OCI-runtime CLI (`stiva create/start/state/kill/delete` over a bundle — the runc drop-in). Single-line addition to `_oci_runtime_path()` once it does. No upstream filing needed — stiva is a sibling repo, tracked in its own roadmap.
 
 ### Recorded negatives (don't chase these)
 
-- **No faster substring search in the stdlib** — `str_contains_cstr` is the same naive O(n·m) loop, so swapping `cstr_contains` for it buys clarity, not speed. The real fix (Aho-Corasick over the literal set) is already in for the code scanner and pinned for data/phylax in 3.20.
 - **No stdlib SHA-256** — kavach correctly stays on sigil for HMAC-SHA256.
 - **`overflow.cyr` operators panic** rather than returning the `-1` sentinel `alloc_checked` relies on — don't swap the existing size guards for them.
-- **Typed-`slice` sweep** — subscripting is read-only (no `_slice_idx_set_W`, still absent at the cc 6.6.6 pin), dot-syntax isn't wired, and kavach's loops are already correctly bounded; adopt `slice` reads only opportunistically on untrusted-input paths (as done for `is_safe_text`/`is_safe_argument`), not as a blanket rewrite.
+- **Typed-`slice` sweep** — kavach's loops are already correctly bounded, so a blanket rewrite buys checks it has; adopt `slice` opportunistically on untrusted-input paths, as `is_safe_text` / `is_safe_argument` do. A subscript store through a slice compiles and is bounds-checked since cyrius 6.7.8, so the language no longer stands in the way.
 
 ---
 

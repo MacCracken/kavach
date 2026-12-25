@@ -98,7 +98,7 @@ src/
 ├── attest_collateral.cyr  Intel DCAP collateral: TCB info v3, QE identity v2,
 │                          PCK + root CRLs, PCK cert SGX extension (v3.14.2)
 ├── attestation.cyr        AttestationResult + AttestationTrust; SGX/TDX quote verification (v3.13.0);
-│                          collateral, TDX RTMRs, Intel's type-6 TDX layout (v3.14.2)
+│                          collateral, TDX RTMRs (v3.14.2); quote v5, both TCBs of a TD 1.5 (v3.14.10)
 └── sandbox_exec.cyr       End-to-end: dispatch → attestation → gate → threat → audit
 ```
 
@@ -281,11 +281,11 @@ Each backend is a plug into the dispatch table. To add `<name>`:
 
 | Dep | Version | Purpose |
 |-----|---------|---------|
-| Cyrius toolchain | 6.7.18 (pinned in `cyrius.cyml`) | `cyrius` runs the pinned toolchain whatever cycc is installed. The 6.6 line returns `Result` / `Option` as a `(tag, payload)` register pair (value form, since 6.6.0). |
+| Cyrius toolchain | 6.7.24 (pinned in `cyrius.cyml`) | `cyrius` runs the pinned toolchain whatever cycc is installed. The 6.6 line returns `Result` / `Option` as a `(tag, payload)` register pair (value form, since 6.6.0). |
 | Cyrius stdlib | resolved by `cyrius deps` into `lib/` (gitignored) | `alloc, args, assert, async, atomic, bayan, bench, chrono, ct, dynlib, fdlopen, fmt, fnptr, freelist, fs, hashmap, hashmap_fast, io, keccak, math, mmap, net, process, random, result, sakshi, sandhi, slice, str, string, syscalls, tagged, thread, thread_local, tls, vec`. `ct` / `keccak` / `thread` / `thread_local` are opt-in modules sigil needs: a missing one builds clean and SIGILLs at the first crypto call. `sys` arrives through sigil's `.deps` sidecar. `chrono` is also hand-included in `src/util.cyr`, `tests/kavach.fcyr` and `tests/samay_integration.tcyr`, a guard from the cc 6.5.26–6.5.27 resolver bug (v3.11.14) that is redundant since 6.5.28. |
-| [sigil](https://github.com/MacCracken/sigil) | 3.13.15 (= the toolchain snapshot's) | SHA-256, HMAC-SHA256 for the audit chain; constant-time compare is the stdlib `ct` module's `ct_eq_bytes_lens`. ⚠ `tls` → `tls_native` includes `lib/sigil.cyr`, so the build takes sigil from the pinned toolchain's stdlib snapshot, and `cyrius deps` (6.5.39+) will not let the `[deps.sigil]` artifact replace it. The pin is kept equal to the snapshot's sigil so the manifest matches the build; a newer sigil arrives with a newer cyrius pin (v3.12.6). |
-| [samay](https://github.com/MacCracken/samay) | 1.5.1 (optional) | Scheduler bridge, `src/samay_bridge.cyr`, which is **not** in `[lib]`. Active through the default-on `scheduler` feature, so kavach's own build and `tests/samay_integration.tcyr` get it, while consumers do not: transitive `[features]` are not parsed, so an optional dep stays inactive downstream (v3.8.3). |
-| [ai-hwaccel](https://github.com/MacCracken/ai-hwaccel) | 2.5.6 (optional) | samay's accelerator dependency, behind the same `scheduler` feature. Its `backend_name` collided with kavach's, hence `os_backend_name` (v3.8.2). |
+| [sigil](https://github.com/MacCracken/sigil) | 3.14.10 declared; the build uses the toolchain snapshot's 3.14.9 | SHA-256, HMAC-SHA256 for the audit chain; constant-time compare is the stdlib `ct` module's `ct_eq_bytes_lens`. ⚠ `tls` → `tls_native` includes `lib/sigil.cyr`, so the build takes sigil from the pinned toolchain's stdlib snapshot, and `cyrius deps` (6.5.39+) will not let the `[deps.sigil]` artifact replace it. A newer sigil arrives with a newer cyrius pin (v3.12.6). The declared tag may be ahead of the snapshot only where the two are the same code on kavach's targets: 3.14.10 changes Windows builds alone. |
+| [samay](https://github.com/MacCracken/samay) | 1.5.2 (optional) | Scheduler bridge, `src/samay_bridge.cyr`, which is **not** in `[lib]`. Active through the default-on `scheduler` feature, so kavach's own build and `tests/samay_integration.tcyr` get it, while consumers do not: transitive `[features]` are not parsed, so an optional dep stays inactive downstream (v3.8.3). |
+| [ai-hwaccel](https://github.com/MacCracken/ai-hwaccel) | 2.6.0 (optional) | samay's accelerator dependency, behind the same `scheduler` feature. Its `backend_name` collided with kavach's, hence `os_backend_name` (v3.8.2). |
 | agnosys | dropped at v3.5.0 | **No longer a dependency.** kavach internalized the Linux security backends it used (Landlock/seccomp = `security.cyr`, SELinux/AppArmor = `mac.cyr`, Linux audit = `kernel_audit.cyr`) as `src/` modules — the `agnosys → agnodrm` decomposition (agnosys narrowed to the device model; its security subsystems became agnodrm). See v3.5.0 in the [CHANGELOG](../../CHANGELOG.md). |
 
 ---
@@ -321,19 +321,18 @@ Each backend is a plug into the dispatch table. To add `<name>`:
 
 See [ADR-004](../adr/004-deferred-features.md) for rationale; [`development/roadmap.md`](../development/roadmap.md) pins each open item to a release.
 
-What's still deferred at v3.14.2 (each row checked against the source; see the roadmap for the release each is pinned to):
+What's still deferred at v3.14.10 (each row checked against the source; see the roadmap for the release each is pinned to):
 
 | Feature | Blocking dep | Trigger condition |
 |---------|--------------|-------------------|
 | **SGX / TDX quote fetch** | SGX or TDX hardware to verify on | Verification, the allowlist and the gate shipped in v3.13.0; Intel's collateral, the RTMRs and the real TDX layout in v3.14.2. kavach's launchers cannot produce a quote (the SGX manifest is never rendered or signed; the TDX launch passes no TDVF firmware), so they refuse a policy that requires attestation |
-| **TDX quote v5** | sigil's `tdx_quote_parse` (v4 only; filed with the type-6 issue) | TD 1.5 quotes from newer QGS releases are refused until sigil parses them |
-| **SEV-SNP verification, SGX sealing** | None upstream: sigil 3.13.15 ships the `snp_report_*` family | kavach-side work, roadmap 3.14.x |
+| **SEV-SNP verification, SGX sealing** | None upstream: sigil ships the `snp_report_*` family | kavach-side work, roadmap 3.14.x |
 | **Firecracker jailer / vsock / snapshot** | None upstream: the stdlib has `sys_setresuid` / `sys_setresgid` | kavach-side work; lower priority, since the microVM boundary already isolates |
 | **Stiva OCI backend** | stiva's runc-compatible OCI-runtime CLI | Single-line addition to `_oci_runtime_path()` once stiva ships it |
-| **async exec** | Cyrius async story still maturing | Synchronous fork+wait remains correct for sandbox-runtime semantics |
-| **Full regex in pattern matchers** | PCRE engine in Cyrius | hand-rolled literal-prefix + char-class matchers cover the v3.x surface |
+| **async exec** | None in the language: cyrius has `async fn` / `await`. sigil and sakshi are synchronous | Synchronous fork+wait remains correct for sandbox-runtime semantics |
+| **Full regex in pattern matchers** | None in the stdlib: `lib/regex.cyr` is a linear-time engine without lookaround | A decision on the five Rust patterns not ported, since each would withhold output the gate releases today (roadmap). Hand-rolled literal-prefix + char-class matchers cover the v3.x surface |
 
-Shipped since the v3.4.0 version of this table: OCI spec resource limits (3.3.1), seccomp (3.9.0) and Landlock (3.11.1) in the exec child, exec by pinned fd for the H4 TOCTOU (3.12.7), SGX / TDX quote verification (3.13.0), and Intel's collateral, the TDX RTMRs and aarch64 namespaces and rootfs entry (3.14.2).
+Shipped since the v3.4.0 version of this table: OCI spec resource limits (3.3.1), seccomp (3.9.0) and Landlock (3.11.1) in the exec child, exec by pinned fd for the H4 TOCTOU (3.12.7), SGX / TDX quote verification (3.13.0), Intel's collateral, the TDX RTMRs and aarch64 namespaces and rootfs entry (3.14.2), and TDX quote v5 (3.14.10).
 
 What was deferred in v3.0 but has since shipped: UUID v4 IDs, WARN-verdict secret redaction, OffenderTracker, sandbox integrity monitoring (all v3.0 closeout); `FileInjection.mode` honoring (v3.1.1); cgroups v2 + HTTP credential proxy (v3.2.0).
 

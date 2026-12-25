@@ -121,17 +121,20 @@ nonce, and the output is withheld.
 
 1. the policy names a root, a measurement and its collateral (for TDX also
    RTMR0 to RTMR2);
-2. the quote parses (a TDX quote in Intel's layout, with type-6 certification
-   data, is unwrapped first);
+2. the quote parses: SGX v3, TDX v4, or TDX v5 with a TD 1.0 or TD 1.5 report
+   (3.14.10);
 3. it verifies to the root: the PCK chain with its validity dates, the PCK's
-   signature over the Quoting Enclave's report, that report's binding of the
-   attestation key, and the key's signature over the quote;
+   signature over the Quoting Enclave's report, that enclave being Intel's, its
+   report's binding of the attestation key, and the key's signature over the
+   quote;
 4. the collateral clears the platform: the TCB info and QE identity are signed
    under the root and current, no CRL lists the PCK certificate, its CA or the
    TCB Signing certificate, and the platform's, TDX module's and QE's statuses
    are ones the policy accepts (`policy_attest_accept_tcb`; UpToDate only by
-   default, Revoked never);
-5. the guest is not a debug guest unless the policy allows one;
+   default, Revoked never). A TD 1.5 report names two TCBs, the one the TD was
+   launched under and the one the platform runs now, and both are held to it;
+5. the guest is not a debug guest unless the policy allows one, and a TD is not
+   bound to a service TD;
 6. the report data starts with the nonce;
 7. the measurement (MRENCLAVE for SGX, MRTD for TDX) is on the allowlist, and
    for TDX each pinned RTMR is on its list.

@@ -18,15 +18,44 @@ var _sy_agnos_image = 0;
 
 # The image `sy_agnos_exec` runs: SY_AGNOS_DEFAULT_IMAGE unless
 # `sy_agnos_set_image` named another (3.14.2), for a mirror, a pinned digest
-# (`…@sha256:…`) or a local build. The name is copied. Returns the previous one.
+# (`…@sha256:…`) or a local build. Returns the previous one, which stays good to read
+# and to set again.
+#
+# With no memory for a new name the image is an empty one, which docker refuses, and
+# not the image before.
 fn sy_agnos_set_image(name) {
     var prev = sy_agnos_image();
     if (name == 0) { _sy_agnos_image = 0; return prev; }
-    var n = strlen(name);
-    var c = alloc(n + 1);
-    memcpy(c, name, n + 1);
-    _sy_agnos_image = c;
+    var kept = _sy_agnos_name(name);
+    if (kept == 0) { kept = ""; }
+    _sy_agnos_image = kept;
     return prev;
+}
+
+# The names set so far, each once and for good: blocks of a link to the one before and
+# the name (3.14.10). They come from `fl_alloc`, so no allocation scope and no
+# `alloc_reset` takes one back. Through 3.14.9 the copy was the open scope's, and an
+# image named inside one was other bytes once the scope's allocator was reset.
+var _sy_agnos_names = 0;
+var _sy_agnos_names_lock = 0;
+
+# The kept copy of `name`, made if this is the first time it is set. 0 with no memory.
+fn _sy_agnos_name(name) {
+    mutex_lock(&_sy_agnos_names_lock);
+    var e = _sy_agnos_names;
+    while (e != 0 && streq(e + 8, name) == 0) { e = load64(e); }
+    if (e == 0) {
+        var n = strlen(name) + 1;
+        e = fl_alloc(8 + n);
+        if (e != 0) {
+            memcpy(e + 8, name, n);
+            store64(e, _sy_agnos_names);
+            _sy_agnos_names = e;
+        }
+    }
+    mutex_unlock(&_sy_agnos_names_lock);
+    if (e == 0) { return 0; }
+    return e + 8;
 }
 
 fn sy_agnos_image() {

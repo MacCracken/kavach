@@ -82,12 +82,23 @@ and unblocking conditions:
 - **Attestation limits** — kavach's own SGX and TDX launchers cannot fetch a
   quote and refuse a policy that requires attestation. The collateral is the
   caller's to fetch and keep current: kavach makes no network call, and refuses
-  collateral past its `nextUpdate`. TDX quote format v5 is not parsed (sigil
-  3.13.15 refuses it). Quote verification itself evaluates Intel's collateral
-  and the TDX RTMRs since v3.14.2.
+  collateral past its `nextUpdate`. A policy cannot name a service TD, so a TD
+  bound to one (a migration TD, say) is refused. Quote verification itself
+  evaluates Intel's collateral and the TDX RTMRs since v3.14.2, and quote v5 with
+  both TCBs of a TD 1.5 since v3.14.10.
 
 Resolved since earlier releases:
 
+- **v3.14.10:**
+  - the tables kavach builds once and keeps lived on the heap. Where a consumer first used kavach inside a cyrius
+    allocation scope (`alloc_push`, cyrius 6.7.19) and then reset the scope's allocator, they pointed into memory that held
+    something else: the seccomp deny list among them, and the audit chain's head. Measured on 3.14.9's sources built with
+    cyrius 6.7.24: the next use crashed on seven of twelve, a lock waited for ever, and the default gate's size limit, the
+    OCI path lists, the container image's name and the next quote's nonce read as what had been written over them. They
+    are in static storage now, or in memory no scope takes back. CHANGELOG 3.14.10.
+  - a payload started while another thread of the same program was allocating could hang before it ran, holding its
+    caller until `timeout_ms`, or for good without one. It had not run, so no confinement was missed. The fork now waits
+    for the allocation. CHANGELOG 3.14.10.
 - **v3.14.9:**
   - a payload's stdout reached the externalization gate cut off at its first NUL, so a credential behind one was released as
     PASS, though 3.11.7 had the gate read true lengths: no capture stored one. CHANGELOG 3.14.9.
@@ -138,8 +149,8 @@ Resolved since earlier releases:
     the PCK/root CRLs were not evaluated, so a genuine platform with an out-of-date
     or revoked TCB passed. For TDX only MRTD (the firmware) was checked, not the
     RTMRs that measure the kernel and command line. Both now fail closed;
-  - TDX verification could not parse a real Intel quote (sigil reads no type-6
-    certification data), so it accepted only synthesized ones;
+  - TDX verification could not parse a real Intel quote (sigil read no type-6
+    certification data then), so it accepted only synthesized ones;
   - runsc's and docker's own error messages reached the externalization gate as
     the payload's stderr.
 

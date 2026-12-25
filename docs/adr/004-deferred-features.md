@@ -213,3 +213,17 @@ is not a deferral from the Rust port: the plan to prepend it is in
 `src/backend_oci.cyr`'s header, and the roadmap tracks it as blocked on stiva.
 The aarch64 refusals of namespaces and rootfs entry (3.12.8) are in ADR-007.
 
+### Amended — v3.14.10
+
+Row 2: sigil parses Intel's TDX layout (3.14.1) and quote v5 (3.14.3), and both
+reach kavach with cyrius 6.7.24, so the unwrap above is gone. A TD 1.5 report is
+held to both its TCBs, the one at launch and the one the platform runs now, and
+a TD bound to a service TD is refused. What is still open from this item is
+unchanged.
+
+Rows 1 and 9 no longer wait on the toolchain, and both stay deferred. The stdlib
+has `async fn` and `await`, but no dependency of kavach's exec path is async, which
+is the other half of § 1's condition. `lib/regex.cyr`, glob-only when § 9 was
+written, is a linear-time regex engine without lookaround; the patterns it would
+serve change what the gate withholds, so they wait for a decision (roadmap).
+

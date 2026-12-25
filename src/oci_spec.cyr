@@ -123,12 +123,13 @@ fn _oci_wants_filter(config) {
 #     spec unescaped because it has matched the table, and runc only warns about one
 #     it does not know, which `_oci_exec_with` would then report as a runtime failure.
 #   - CAP_SYS_ADMIN under the filter. `open_tree_attr` gets past the filter by name
-#     (see `_oci_seccomp_json`) and needs CAP_SYS_ADMIN to clone a tree. Measured
-#     under runc 1.5.2 with the filter on and a read-only rootfs: a direct create
-#     read EROFS, while `open_tree_attr` with MOUNT_ATTR_RDONLY in `attr_clr`
-#     returned a writable clone, and a file created through it appeared in the
-#     rootfs. No `move_mount` is needed. A caller who needs the capability turns
-#     the filter off. gVisor's spec carries no filter, so this does not apply there.
+#     where libseccomp does not know it (see `_oci_seccomp_json`), and needs
+#     CAP_SYS_ADMIN to clone a tree. Measured under runc 1.5.2 with the filter on
+#     and a read-only rootfs: a direct create read EROFS, while `open_tree_attr`
+#     with MOUNT_ATTR_RDONLY in `attr_clr` returned a writable clone, and a file
+#     created through it appeared in the rootfs. No `move_mount` is needed. A caller
+#     who needs the capability turns the filter off. gVisor's spec carries no filter,
+#     so this does not apply there.
 #[must_use]
 fn oci_capabilities_refusal(config) {
     if (config == 0) { return 0; }
@@ -203,8 +204,12 @@ fn _oci_capabilities_json(config) {
 # runsc's boot path applies neither (read, not run). Its /proc is its own.
 #
 # Built once and kept (3.14.7): the tables are fixed, and the 35 appends cost
-# `oci_spec_filtered` 5.5% when they ran for every spec. The spec copies it.
+# `oci_spec_filtered` 5.5% when they ran for every spec. The spec copies it. Kept in
+# static storage since 3.14.10 (`_kv_tab_row`'s comment says why); a text that
+# outgrew it would be built for each spec.
 var _OCI_PATHS_JSON = 0;
+var _OCI_PATHS_JSON_SIZE = 1024;
+var _OCI_PATHS_JSON_BUF[128];
 
 fn _oci_paths_json() {
     if (_OCI_PATHS_JSON != 0) { return _OCI_PATHS_JSON; }
@@ -228,7 +233,12 @@ fn _oci_paths_json() {
         i = i + 1;
     }
     str_builder_add_cstr(sb, "]");
-    _OCI_PATHS_JSON = str_data(str_builder_build(sb));
+    var text = str_data(str_builder_build(sb));
+    var n = strlen(text) + 1;
+    if (n > _OCI_PATHS_JSON_SIZE) { return text; }
+    memcpy(&_OCI_PATHS_JSON_BUF, text, n);
+    atomic_fence();
+    _OCI_PATHS_JSON = &_OCI_PATHS_JSON_BUF;
     return _OCI_PATHS_JSON;
 }
 
@@ -263,9 +273,10 @@ fn _oci_paths_json() {
 # ⚠ One deny entry cannot hold by name. A runtime resolves a name through
 # libseccomp and skips one it does not know, silently, and a spec cannot give a
 # number. runc 1.5.2 with libseccomp 2.6.0 does not know `open_tree_attr` (Linux
-# 6.15). No default set holds CAP_SYS_ADMIN, and `oci_capabilities_refusal` refuses
-# to grant it here, which closes that from the other side. An older libseccomp may
-# skip more of the mount API, each call of which needs the same capability:
+# 6.15); under runc 1.6.1 with libseccomp 2.6.2 the payload dies at the call. No
+# default set holds CAP_SYS_ADMIN, and `oci_capabilities_refusal` refuses to grant
+# it here, which closes that from the other side on every host. An older libseccomp
+# may skip more of the mount API, each call of which needs the same capability:
 # `test_oci_payload_observes_the_filter` reports what a host denies.
 #
 # Not for gVisor. runsc applies a spec's filter only under `--oci-seccomp`, and

@@ -60,7 +60,7 @@ secondary ABIs may not be used to circumvent the restrictions applied to the nat
 
 ### 2. Filter tables hold native numbers, one column per architecture
 
-Each row gives both numbers side by side (`_seccomp_push(v, x86_64, aarch64)`), from
+Each row gives both numbers side by side (`_seccomp_deny_row(n, name, x86_64, aarch64)`, `_seccomp_push` through 3.14.9), from
 `asm/unistd_64.h` and `asm-generic/unistd.h`, with -1 where an architecture has no such call. The
 stdlib's `SYS_*` names are deliberately not used here. The aarch64 peer spells some calls with x86
 numbers that are renumbered only at a `syscall()` site, and filter data never passes through one.

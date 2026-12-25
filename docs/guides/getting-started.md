@@ -12,7 +12,7 @@ cyrius build src/main.cyr build/kavach
 ./build/kavach                             # runs the end-to-end demo
 ```
 
-Cyrius toolchain `6.6.6` required (pinned in `cyrius.cyml`). The pin matches
+Cyrius toolchain `6.7.24` required (pinned in `cyrius.cyml`). The pin matches
 the installed `cycc`; if `cycc` later drifts ahead of the pin, skip local
 `cyrius fmt` writes to avoid minor-version drift.
 Dependencies are declared in [`cyrius.cyml`](../../cyrius.cyml):
@@ -26,18 +26,18 @@ Dependencies are declared in [`cyrius.cyml`](../../cyrius.cyml):
   hand-included at the top of `src/util.cyr` (and in `tests/kavach.fcyr` +
   `tests/samay_integration.tcyr`), a guard from a cc 6.5.26–6.5.27 resolver bug
   that upstream fixed in 6.5.28 — see v3.11.14 and v3.12.6 in the CHANGELOG.
-- **[sigil](https://github.com/MacCracken/sigil) 3.12.18** for SHA-256 and
+- **[sigil](https://github.com/MacCracken/sigil) 3.14.10** for SHA-256 and
   HMAC-SHA256 (used by `src/audit.cyr`). Constant-time compare
   (`src/util.cyr::ct_streq`) uses the stdlib `ct` module's `ct_eq_bytes_lens`.
   sigil comes from the pinned toolchain's stdlib snapshot (`tls` pulls it in),
   and `cyrius deps` will not let the `[deps.sigil]` artifact replace a stdlib
-  leaf, so the pin is kept equal to the snapshot's sigil; a newer sigil arrives
-  with a newer cyrius pin. The agnosys dependency was dropped at v3.5.0 —
+  leaf, so the build uses the snapshot's 3.14.9 (the same code on kavach's
+  targets); a newer sigil arrives with a newer cyrius pin. The agnosys dependency was dropped at v3.5.0 —
   kavach internalized the Linux security backends it used (Landlock/seccomp,
   MAC, Linux-audit) as `src/` modules (the `agnosys → agnodrm` decomposition);
   see v3.5.0 in the CHANGELOG.
-- **[samay](https://github.com/MacCracken/samay) 1.1.5** and
-  **[ai-hwaccel](https://github.com/MacCracken/ai-hwaccel) 2.4.0**, optional
+- **[samay](https://github.com/MacCracken/samay) 1.5.2** and
+  **[ai-hwaccel](https://github.com/MacCracken/ai-hwaccel) 2.6.0**, optional
   behind the default-on `scheduler` feature, for the test-only scheduler bridge.
   Consumers of kavach do not inherit them.
 

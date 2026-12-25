@@ -50,8 +50,11 @@ jobs:
           set -e
           CYRIUS_VERSION="${CYRIUS_VERSION:-$(grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed -E 's/^cyrius[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')}"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run: a failed download piped to `sh` is an empty script, which
+          # succeeds, and the job stops later at a missing `cyrius`.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Check the committed lock
@@ -271,8 +274,11 @@ jobs:
           set -e
           CYRIUS_VERSION="${CYRIUS_VERSION:-$(grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed -E 's/^cyrius[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')}"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run: a failed download piped to `sh` is an empty script, which
+          # succeeds, and the job stops later at a missing `cyrius`.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Install qemu-user
@@ -304,12 +310,54 @@ jobs:
           grep -q "kavach v" /tmp/kavach_a64_out || { echo "FAIL: banner missing"; cat /tmp/kavach_a64_out; exit 1; }
 
       - name: Tests (aarch64, qemu)
+        # qemu-user can hang when a threaded guest forks, between two locks of its own
+        # (roadmap, "Beyond 3.x"), and `release.yml` runs this workflow, so a hang here
+        # would leave a pushed tag without a release. A try gets ten minutes, where 3.14.7
+        # to 3.14.9 took 45 to 104 seconds here, and one that this limit stopped is started
+        # again, twice at most. Nothing else is: a failed assertion, a crash, a missing
+        # summary or a short count fails the step at once, and so does a stopped try that
+        # had already failed an assertion.
+        # A second try here hides nothing of kavach's: the native job below runs this same
+        # binary on aarch64 hardware, with no qemu in between and no second try.
+        #
+        # 124 and 137 are also what 124 and 137 failed assertions exit with, and 137 is a
+        # kill from elsewhere, so the clock has to agree that the limit was reached.
+        # `timeout` leads its own process group. Killing the group takes what outlived it.
+        #
+        # The floor is what 3.14.9 ran in this job. Fewer means groups went missing.
+        timeout-minutes: 32   # three tries of ten minutes, ten seconds each to die, and room
         run: |
-          rc=0
-          qemu-aarch64 build/kavach-test-aarch64 > /tmp/kavach_tests.txt 2>&1 || rc=$?
-          cat /tmp/kavach_tests.txt
+          limit=600
+          tries=3
+          floor=1674
+          for try in $(seq "$tries"); do
+            rc=0
+            stopped=0
+            SECONDS=0
+            sh -c 'echo $$ > /tmp/kavach_try.pid; exec timeout -k 10 "$1" qemu-aarch64 build/kavach-test-aarch64' \
+              sh "$limit" > /tmp/kavach_tests.txt 2>&1 || rc=$?
+            if [ "$SECONDS" -ge "$limit" ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; }; then stopped=1; fi
+            kill -KILL -- "-$(cat /tmp/kavach_try.pid)" 2> /dev/null || true
+            cat /tmp/kavach_tests.txt
+            [ "$stopped" -eq 1 ] || break
+            echo "::warning title=tests (aarch64 / qemu)::try $try of $tries was stopped after $limit seconds: qemu-user can deadlock when a threaded guest forks"
+            if grep -q '^  FAIL: ' /tmp/kavach_tests.txt; then break; fi
+          done
           sum=$(grep -E '^[0-9]+ passed' /tmp/kavach_tests.txt | tail -1)
           echo "::notice title=tests (aarch64 / qemu)::${sum:-no summary line}"
+          if [ "$stopped" -eq 1 ]; then
+            if grep -q '^  FAIL: ' /tmp/kavach_tests.txt; then
+              echo "::error title=tests (aarch64 / qemu)::an assertion failed before try $try was stopped"
+            else
+              echo "::error title=tests (aarch64 / qemu)::all $tries tries were stopped after $limit seconds, so the suite never finished"
+            fi
+          elif [ "$rc" -eq 0 ]; then
+            passed=${sum%% *}
+            if [ "${passed:-0}" -lt "$floor" ]; then
+              echo "::error title=tests (aarch64 / qemu)::${sum:-no summary line}, where at least $floor assertions must pass"
+              rc=1
+            fi
+          fi
           exit $rc
 
       - name: Upload the aarch64 test binary

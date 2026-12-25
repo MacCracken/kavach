@@ -43,6 +43,38 @@ include "lib/random.cyr"
 # (`check-bundles.py` caught it), so it is here for the same reason.
 include "lib/mmap.cyr"
 
+# ---- tables that outlive the heap they were first asked for in (3.14.10) ----
+#
+# kavach builds its fixed tables once, on first use, and keeps them. Until 3.14.10 it
+# kept them on the heap. Since cyrius 6.7.19 a caller may route `alloc` to an allocator
+# of its own for a while (`alloc_push`) and reset that allocator afterwards, and
+# `alloc_reset` has always taken the whole heap back. A table first asked for inside
+# such a scope then pointed into memory that held something else: the seccomp deny
+# list, the capability names, the syscall names, the scanner's patterns. So each table
+# is an array in static storage, `store64(tab + 24 + i * 8)` the rows behind a vec's own
+# three-word header, and `vec_len` / `vec_get` read it as they always did.
+#
+# Two threads may build one table at once. Both write the same values to the same
+# words, and the header, with its final length, goes in after the rows, so no reader
+# sees a table shorter than it is. A caller publishes the table (sets the global that
+# says it is built) only after `_kv_tab_seal`.
+fn _kv_tab_row(tab, cap, n, value): i64 {
+    # A row that does not fit is counted and not written; `_kv_tab_seal` refuses it.
+    if (n < cap) { store64(tab + 24 + n * 8, value); }
+    return n + 1;
+}
+
+# The table as a vec of `n` rows, or 0 when `n` rows did not fit its `cap`: a table
+# that outgrew its storage is refused whole, never cut short.
+fn _kv_tab_seal(tab, cap, n): i64 {
+    if (n > cap) { return 0; }
+    store64(tab, tab + 24);
+    store64(tab + 8, n);
+    store64(tab + 16, n);
+    atomic_fence();
+    return tab;
+}
+
 # ---- portable filesystem-removal shims -----------------------------------
 # ⛔ THE AGNOS AND LINUX SYSCALL WRAPPERS HAVE DIFFERENT ARITIES, and kavach called the Linux form
 # unguarded in eight files. On Linux `sys_unlink(path)` / `sys_rmdir(path)` take one argument; on
@@ -192,12 +224,22 @@ fn kv_lstat(path, statbuf): i64 {
 # and are undefined too — they warn today and error the moment reachability analysis, an inliner,
 # or one new caller shifts. Leaving three of a family of four un-shimmed keeps a build break loaded
 # for whoever touches this next, which is exactly how the 2026-08-01 aethersafha stop happened.
+#
+# 3.14.10: the allocator's locks are held across the fork. fork copies the calling thread alone, so
+# a lock another thread held at that moment stayed held in the child, and the child's first `alloc`
+# never returned: joining a cgroup allocates the file's name, and a step that fails allocates its
+# error. The payload never ran, and the caller waited for it until the deadline, or for good without
+# one. With one thread it is a plain fork. A child here allocates with `alloc` alone, so
+# `lib/alloc.cyr`'s pair is enough; the freelist's `fork_safe` would add a leaf to the confine bundle.
 fn kv_fork(): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 1;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return sys_fork();
+    alloc_fork_prepare();
+    var pid = sys_fork();
+    alloc_fork_release();
+    return pid;
     #endif
 }
 
@@ -821,21 +863,10 @@ fn str_to_lower_into(src, dst) {
     return 0;
 }
 
-# 1 if haystack contains needle (both null-terminated cstrs). Linear search.
+# 1 if haystack contains needle (both null-terminated cstrs). An empty needle is found.
+# The stdlib's search since 3.14.10: cyrius 6.7.21's goes from one of the needle's first
+# bytes to the next a word at a time, where this compared at every byte.
 fn cstr_contains(haystack, needle) {
-    var hlen = strlen(haystack);
-    var nlen = strlen(needle);
-    if (nlen == 0) { return 1; }
-    if (nlen > hlen) { return 0; }
-    var i = 0;
-    while (i + nlen <= hlen) {
-        var j = 0;
-        while (j < nlen) {
-            if (load8(haystack + i + j) != load8(needle + j)) { break; }
-            j = j + 1;
-        }
-        if (j == nlen) { return 1; }
-        i = i + 1;
-    }
-    return 0;
+    if (strstr(haystack, needle) < 0) { return 0; }
+    return 1;
 }

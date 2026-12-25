@@ -1,12 +1,9 @@
-# 2026-11-02 — sigil's `tdx_quote_parse` refuses every TDX quote a real TD produces: it does not read the type-6 certification data — OPEN (upstream: sigil)
+# 2026-11-02 — sigil's `tdx_quote_parse` refuses every TDX quote a real TD produces: it does not read the type-6 certification data — RESOLVED (sigil 3.14.1, kavach 3.14.10)
 
-**Status:** open upstream. **Worked around in kavach 3.14.2** (`_attest_tdx_parse`, `src/attestation.cyr`), and
-kavach verifies real quotes through it. Rechecked at kavach 3.14.4: unchanged, and not repaired there. Rechecked
-at kavach 3.14.7 (2026-11-07), measured: `tdx_quote_parse` on the real quote still returns 0 and `_attest_tdx_parse`
-1. Rechecked at kavach 3.14.8 (2026-11-07), measured the same way by `test_attest_real_intel_quotes`: unchanged. The pin is
-still cyrius 6.7.18, the newest toolchain installed here, so no sigil past 3.13.15 can reach kavach yet. The fix
-belongs in sigil, whose rules need the maintainer's go-ahead for what ships in it, and it reaches kavach only
-when the cyrius pin moves to a snapshot that folds it (CLAUDE.md hazard 4). The workaround stays until then.
+**Status:** ✅ **RESOLVED in kavach 3.14.10** (cyrius pin 6.7.24, whose snapshot folds sigil 3.14.9). sigil 3.14.1 reads the
+type-6 certification data and sigil 3.14.3 quote v5, and kavach's workaround is gone. See the resolution at the end. It
+was worked around from kavach 3.14.2 (`_attest_tdx_parse`, `src/attestation.cyr`) and rechecked, unchanged, at 3.14.4,
+3.14.7 and 3.14.8.
 **Checked against:** sigil **3.13.15**, the snapshot sigil of the cyrius 6.7.18 pin (CLAUDE.md hazard 4):
 `tdx_quote_parse` in `lib/sigil.cyr` (~25463), `tdx_quote_verify_full_into` (~25698).
 **Severity:** TDX quote verification cannot accept a genuine quote. Measured, not read: an Intel-signed TDX v4
@@ -71,3 +68,22 @@ right; kavach's test passes the quote's own length.
 `_attest_tdx_parse` tries `tdx_quote_parse` first. When that fails, the quote is v4, the certification data
 after the attestation key is type 6, and its size runs exactly to the end, kavach parses a copy without the
 6-byte header. Anything else is refused as before. The workaround goes when sigil parses the wrapper.
+
+## Resolution (kavach 3.14.10, 2026-12-24)
+
+- **sigil 3.14.1** parses the type-6 certification data, with both sizes ending exactly where they should, and refuses the
+  flat layout. **sigil 3.14.3** parses quote v5 with a TD 1.0, TD 1.5 or extended TD 1.5 report. Both reach kavach with
+  cyrius 6.7.24, whose stdlib carries sigil 3.14.9.
+- **`_attest_tdx_parse` is deleted**, with its two byte readers. `kavach_attest_tdx_quote` calls `tdx_quote_parse` on the
+  quote as it came. `test_attest_real_intel_quotes` still affirms the Intel-signed v4 quote, and
+  `test_attest_tdx_with_collateral` now refuses the flat layout, which 3.14.9 read when given one.
+- **Quote v5 is verified**, which this file had set aside. A TD 1.5 report carries two things v4 has no field for, and
+  sigil leaves both to the caller:
+  - **TEE_TCB_SVN2**, the TDX TCB the platform runs now, beside TEE_TCB_SVN, the one the TD was launched under. kavach grades
+    both against the collateral, the platform's level and the TDX module's, and the policy must accept both.
+  - **MRSERVICETD**, the service TD bound to this one. A policy has no field to name one, so a TD bound to one is refused.
+- **Two real v5 quotes** from dcap-qvl are in `tests/data/dcap-qvl/`. Measured with Intel's collateral: `tdx_quote_td15ex` is
+  affirmed, UpToDate by both its TCBs, and `tdx_quote_outdated` verifies to Intel's root and is refused, because its
+  platform is below every TCB level (its eighth SGX component is 3, and every level in that collateral wants 5).
+- `test_attest_tdx_quote_v5` runs the same rules over generated quotes: 30 assertions. Fifteen changes to the new code, one
+  at a time, each failed a test or crashed the suite.

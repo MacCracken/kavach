@@ -98,8 +98,9 @@ struct ExternalizationPolicy {
 
 var EXT_POLICY_SIZE = 40;
 
-fn ext_policy_default() {
-    var p = alloc(EXT_POLICY_SIZE);
+fn ext_policy_default() { return _ext_policy_fill(alloc(EXT_POLICY_SIZE)); }
+
+fn _ext_policy_fill(p) {
     ExternalizationPolicy_set_enabled(p, 1);
     # 50 MiB
     ExternalizationPolicy_set_max_artifact_size_bytes(p, 52428800);

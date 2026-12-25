@@ -32,7 +32,7 @@ fn main() {
 }
 
 var r = main();
-syscall(60, r);
+syscall(SYS_EXIT, r);
 ```
 
 ## What happens

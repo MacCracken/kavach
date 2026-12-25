@@ -75,6 +75,11 @@ fn kavach_audit_entry_new() {
 # `sandbox_exec` records to one process-wide chain (`sandbox_exec_set_audit_chain`),
 # and two records at once read the same head: two entries with one serial and one
 # `prev_hmac`, so the log no longer verifies as a chain.
+#
+# `last_hmac` points at the chain's own 65 bytes after the fields (3.14.10), "" before
+# the first record. A chain outlives the records in it: through 3.14.9 the head was the
+# last entry's string, so a record made inside an allocation scope left the chain's head
+# in memory the scope gave back, and the next entry was linked to whatever stood there.
 #derive(accessors)
 struct AuditChain {
     log_path;
@@ -85,19 +90,15 @@ struct AuditChain {
     lock;
 }
 
-var AUDIT_CHAIN_SIZE = 48;
+var AUDIT_CHAIN_SIZE = 120;
+var _AUDIT_CHAIN_OFF_HEAD = 48;
 
-# The mutex in `*cell`, made on first use (3.14.8). The first thread to publish
-# one wins and every other uses it, so a lock nobody made at startup is still one
-# lock. Never 0 unless the allocator is out.
-fn kavach_lock_cell(cell) {
-    var m = atomic_load(cell);
-    if (m != 0) { return m; }
-    var fresh = mutex_new();
-    if (fresh == 0) { return 0; }
-    if (atomic_cas(cell, 0, fresh) == 1) { return fresh; }
-    return atomic_load(cell);
-}
+# The mutex of the 8-byte `cell`, which starts as 0: the cell itself (3.14.10). A
+# mutex is one 8-byte cell and a zeroed one is a free lock (cyrius lib/sync.cyr), so
+# there is nothing to make. Through 3.14.9 the first use put a mutex on the heap and
+# its address in the cell; made inside an allocation scope (`alloc_push`), it was gone
+# when the scope's allocator was reset, and the next lock waited for ever.
+fn kavach_lock_cell(cell) { return cell; }
 
 # Compute HMAC-SHA256 over a cstr message; return 65-byte hex cstr.
 # Returns 0 on null msg (propagated overflow from upstream).
@@ -303,12 +304,12 @@ fn audit_chain_open(log_path, hmac_key, hmac_key_len) {
 # Record an event. event_type and payload must be cstrs; payload should be
 # pre-serialized (no escape handling here).
 fn audit_chain_record(chain, event_type, payload) {
-    # SAFETY: `lock` is the chain's sixth field, at +40 of AUDIT_CHAIN_SIZE (48),
+    # SAFETY: `lock` is the chain's sixth field, at +40 of AUDIT_CHAIN_SIZE (120),
     # which `audit_chain_open` allocates and zeroes.
     var m = kavach_lock_cell(chain + 40);
-    if (m != 0) { mutex_lock(m); }
+    mutex_lock(m);
     var entry = _audit_chain_record_locked(chain, event_type, payload);
-    if (m != 0) { mutex_unlock(m); }
+    mutex_unlock(m);
     return entry;
 }
 
@@ -320,7 +321,10 @@ fn _audit_chain_record_locked(chain, event_type, payload) {
     memcpy(timestamp, &ts_buf, ts_len);
     store8(timestamp + ts_len, 0);
 
-    var prev = AuditChain_last_hmac(chain);
+    # The entry's own copy: the chain's is written over by the next record.
+    var head = AuditChain_last_hmac(chain);
+    var prev = alloc(strlen(head) + 1);
+    memcpy(prev, head, strlen(head) + 1);
     var msg = _sign_input(serial, event_type, payload, timestamp, prev);
     var hmac_hex = _hmac_hex(AuditChain_hmac_key(chain),
       AuditChain_hmac_key_len(chain), msg);
@@ -342,7 +346,10 @@ fn _audit_chain_record_locked(chain, event_type, payload) {
         return 0;
     }
 
-    AuditChain_set_last_hmac(chain, hmac_hex);
+    # SAFETY: `hmac_hex` is `_hmac_hex`'s 64 digits and a NUL, and AUDIT_CHAIN_SIZE
+    # leaves 72 bytes from _AUDIT_CHAIN_OFF_HEAD.
+    memcpy(chain + _AUDIT_CHAIN_OFF_HEAD, hmac_hex, 65);
+    AuditChain_set_last_hmac(chain, chain + _AUDIT_CHAIN_OFF_HEAD);
     AuditChain_set_next_serial(chain, serial + 1);
     return entry;
 }

@@ -60,8 +60,13 @@ fn sandbox_last_attestation(sandbox) {
 # ---- Attestation (3.13.0) -------------------------------------------------
 var _last_attestation = 0;
 var _attest_time = 0;
-var _attest_next_nonce = 0;
+
+# The nonce a caller set for the next attesting exec, and its length (0 for none), in
+# static storage and under a lock of their own (3.14.10). Through 3.14.9 a copy in the
+# caller's allocation scope, gone when the scope was reset.
+var _ATTEST_NEXT_NONCE[8];
 var _attest_next_nonce_len = 0;
+var _attest_next_nonce_lock = 0;
 
 # The AttestationResult of the last exec whose quote was checked, or 0: the
 # policy did not require attestation, or the exec stopped before the check.
@@ -81,32 +86,34 @@ fn sandbox_exec_set_attest_time(t) { _attest_time = t; return 0; }
 # Bind the next exec's quote to `nonce` (1 to 64 bytes) instead of a random
 # one: a relying party's challenge, so the quote is fresh for that party. Used
 # once; the exec after it draws a random nonce again. Returns 0, or -1 for a
-# nonce of the wrong length.
+# nonce of the wrong length. The copy is not the caller's allocation scope's
+# (3.14.10), so the exec may come after the scope it was set in.
 #
 # "The next exec" is the process's next attesting one, which takes it under
 # `_attest_exec_lock`, so it reaches one exec and no other.
 fn sandbox_exec_set_attest_nonce(nonce, len) {
     if (nonce == 0 || len <= 0 || len > ATTEST_NONCE_MAX) { return 0 - 1; }
-    var copy = alloc(len);
-    memcpy(copy, nonce, len);
-    _attest_next_nonce = copy;
+    mutex_lock(&_attest_next_nonce_lock);
+    memcpy(&_ATTEST_NEXT_NONCE, nonce, len);
     _attest_next_nonce_len = len;
+    mutex_unlock(&_attest_next_nonce_lock);
     return 0;
 }
 
-# The nonce for this exec: the caller's, once, or 32 bytes from the kernel
-# CSPRNG. Returns 0 if getrandom fails, which fails the exec. Set on `sandbox`,
-# and on the process-wide pair, which the caller holds `_attest_exec_lock` for.
+# The nonce for this exec, in memory of the exec's own: the caller's, once, or 32
+# bytes from the kernel CSPRNG. Returns 0 if getrandom fails or there is no memory,
+# which fails the exec; a caller's nonce is then still there for the next. Set on
+# `sandbox`, and on the process-wide pair, which the caller holds `_attest_exec_lock`
+# for.
 fn _attest_take_nonce(sandbox) {
-    var n = 0;
-    var len = 0;
-    if (_attest_next_nonce_len > 0) {
-        n = _attest_next_nonce;
-        len = _attest_next_nonce_len;
-        _attest_next_nonce = 0;
-        _attest_next_nonce_len = 0;
-    } else {
-        n = alloc(32);
+    var n = alloc(ATTEST_NONCE_MAX);
+    if (n == 0) { return 0; }
+    mutex_lock(&_attest_next_nonce_lock);
+    var len = _attest_next_nonce_len;
+    memcpy(n, &_ATTEST_NEXT_NONCE, len);
+    _attest_next_nonce_len = 0;
+    mutex_unlock(&_attest_next_nonce_lock);
+    if (len == 0) {
         if (fill_random(n, 32) != 32) { return 0; }
         len = 32;
     }
@@ -125,9 +132,13 @@ fn _attest_clear(sandbox) {
     return 0;
 }
 
+# The gate's policy when the caller set none: in static storage (3.14.10), since it is
+# kept for good and the heap may not be (`_kv_tab_row`'s comment in util.cyr).
+var _EXT_POLICY_STORE[5];
+
 fn _ensure_default_ext_policy() {
     if (_default_ext_policy == 0) {
-        _default_ext_policy = ext_policy_default();
+        _default_ext_policy = _ext_policy_fill(&_EXT_POLICY_STORE);
     }
     return _default_ext_policy;
 }
@@ -223,11 +234,6 @@ fn sandbox_exec(sandbox, command) {
             return 0;
         }
         lock = kavach_lock_cell(&_attest_exec_lock);
-        if (lock == 0) {
-            kavach_err_print(KAVACH_ERR_POLICY_VIOLATION, "attestation required; no lock");
-            _audit_record_if(audit, "exec_error", "attestation required; no lock");
-            return 0;
-        }
         mutex_lock(lock);
         if (_attest_take_nonce(sandbox) == 0) {
             backend_attest_reset(0, 0);
@@ -337,9 +343,10 @@ fn kavach_init() {
     alloc_init();
     sha256_global_init();
     # 3.14.8: the tables kavach builds once and only reads after, built here, on
-    # the thread that calls this before a consumer starts others. Each is
-    # published only when whole, so building one late on two threads costs a
-    # second copy and nothing else; this keeps even that off the exec path.
+    # the thread that calls this before a consumer starts others, which keeps the
+    # building off the exec path. One first asked for on two threads at once is
+    # right too: each is in static storage and published only when whole, both
+    # threads write the same words, and the automaton is built under a lock.
     _cg_automaton();
     _seccomp_deny_list();
     _seccomp_allow_list();

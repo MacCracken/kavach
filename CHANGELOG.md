@@ -7,6 +7,161 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.10] — 2026-12-24
+
+kavach moves to cyrius 6.7.24, whose stdlib carries sigil 3.14.9. That sigil reads Intel's TDX quote layout and quote v5, so
+kavach's workaround goes and a TD 1.5's quote is verified by both TCBs it names, which closes the last open issue. The
+tables kavach builds once and keeps are in static storage, so they outlive a caller's allocation scope. And a payload started
+while another thread allocates no longer hangs before it runs. **2445** assertions on x86-64, from 2241, and **1941** on aarch64
+under qemu, from 1737.
+
+### ⚠ Behaviour changes
+
+- **A TDX quote of format v5 is verified**, with a TD 1.0, TD 1.5 or extended TD 1.5 report. It was refused as not parsing. A
+  TD 1.5 report names two TCBs, the one the TD was launched under and the one the platform runs now
+  (TEE_TCB_SVN2), and `policy_attest_accept_tcb`'s statuses are asked of both. `details` names both
+  ("…; now TCB UpToDate, TDX module UpToDate"). `AttestationResult_tcb_status` stays the platform's at launch.
+- **A TD bound to a service TD is refused** ("the TD is bound to a service TD"): its MRSERVICETD is not zero, and a policy has no
+  field to name one. Only a TD 1.5 report says so.
+- **sigil's verifiers ask more of a quote** (its 3.14.1): the Quoting Enclave must be Intel's by vendor id and MRSIGNER, whatever
+  the collateral says, and a TDX quote without Intel's type-6 wrapper does not parse. No TD produces the flat layout, but sigil
+  3.13.15 and so kavach read it. A test fixture made for an earlier release needs both; `tests/attest_vectors.cyr` and
+  `scripts/gen-collateral-vectors.py` have them.
+- **`kavach_lock_cell(cell)` returns the cell itself**, which is the mutex. Through 3.14.9 it returned a mutex on the heap and kept
+  its address in the cell. A caller that locks what it returns is unaffected.
+- **`AUDIT_CHAIN_SIZE` is 120**, from 48: a chain holds its own copy of its head. `AuditChain_last_hmac` points at that copy, which
+  the next record writes over; an entry's `prev_hmac` is the entry's own.
+
+### Fixed
+
+- **What kavach builds once and keeps died with a caller's allocation scope.** Since cyrius 6.7.19 a program may send every
+  `alloc` to an allocator of its own (`alloc_push`) and reset that allocator afterwards, and `alloc_reset` has always taken the
+  heap back. A table first asked for in such a scope then pointed at memory holding something else. 3.14.9's sources, built with
+  6.7.24: first use inside a scope, the scope popped, its arena reset and written over, second use:
+
+  | Kept on the heap | Bytes | Second use |
+  |---|---|---|
+  | the seccomp deny list and its names | 816 | crash |
+  | the seccomp allow list | 408 | crash |
+  | the capability names | 920 | crash |
+  | the syscall name map | 5,824 | crash |
+  | the code scanner's patterns and automaton | 1,775,592 | crash |
+  | the quote verifier's scratch, and its collateral's | 131,144 + 65,648 | crash, each |
+  | the OCI path lists' JSON | 1,280 | a 7,200-byte string of the arena's new bytes, from 268 |
+  | the gate's default policy | 40 | a size limit of whatever was written there |
+  | a lock made on first use | 8 | waits for ever |
+  | the copy of the container image's name (`sy_agnos_set_image`) | the name's | the arena's new bytes |
+  | the copy of the next quote's nonce (`sandbox_exec_set_attest_nonce`) | up to 64 | the arena's new bytes |
+
+  The tables, the JSON, the automaton, the default policy and the next quote's nonce are static arrays now, and each lock is its
+  own cell. The audit chain's head had the same fault, in a different place: the chain kept the last entry's string, so a record
+  made in a scope left the next one linked to whatever stood there.
+- **A quote's scratch is taken for the quote and given back after it**, from the stdlib's freelist (`fl_alloc`), which no scope and
+  no reset takes back. A quote costs a scope, or the heap, its result with the strings made for it, and 80 bytes more, which
+  stay as the result does: the 40-byte records of two allocators, the quote's and its collateral check's. That is 736 bytes for the
+  tests' TDX quote and 440 for their SGX one, and a scope of 1 KiB verifies either. 3.14.9's sources, built with 6.7.24, take 656 and
+  360, after a first quote that also makes the scratch. Once a program has started a thread cyrius opens no scope: the 128 KiB arena
+  then comes from the heap, once, and each quote takes the last one's. The arena's 56-byte header is a new one each time, so a quote
+  costs 792 and 496 bytes there, where 3.14.9's sources still take 656 and 360. Inside sixteen nested scopes, cyrius's limit, the
+  arena comes from the innermost, which needs room for it.
+- **A nonce given to `sandbox_exec_set_attest_nonce` has one place, and a name given to `sy_agnos_set_image` is kept once.** Each
+  call left another copy on the heap. The nonce waits in static storage for the exec that takes it, which holds it in 64 bytes
+  allocated with the rest of that exec. A name is kept in the freelist once, however often it is set, and the one
+  `sy_agnos_set_image` returns stays good. With no memory for a new name the image becomes an empty one, which docker refuses. An
+  attesting exec with no memory for its nonce fails, and leaves the nonce for the next.
+- **A payload could hang before it ran, where another thread was allocating.** fork copies the calling thread alone, so a thread
+  inside `alloc` at that moment left the allocator's lock held in the child for good. Before it executes the payload the child
+  allocates to join a cgroup, as a confined payload of a policy with a memory, CPU or process limit does, and to describe a
+  confinement step that failed. It then waited on that lock until `timeout_ms` killed it (exit 137, `timed_out` 1), or for good
+  with no timeout. Measured on x86-64 with two threads capturing `/bin/true`, a directory standing in for its cgroup, beside
+  two threads scanning code: 4 of 1,400 captures met their 2-second deadline with the old fork, and none of 1,400 with this
+  one. `kv_fork` holds the allocator's locks across the fork (`alloc_fork_prepare`, cyrius 6.7.19). This is also what failed
+  `concurrent_runs_keep_their_own_results` on aarch64 under qemu, which 3.14.9 recorded without a cause.
+- **The code scanner's automaton takes 888,576 bytes**, from 1.77 MB: its transitions are 32-bit, and node numbers never passed
+  846. It is in the program's static data, untouched until the first scan, so cyrius's "large static data" note reads 1,485,152
+  bytes for `src/main.cyr`, from 665,216.
+- **sigil refused every TDX quote a real TD produces**
+  ([archived issue](docs/development/issues/archived/2026-11-02-sigil-tdx-quote-type6-wrapper.md)), and kavach unwrapped the
+  type-6 certification data itself from 3.14.2. `_attest_tdx_parse` is deleted. Two real v5 quotes from dcap-qvl join the test
+  data. With Intel's collateral, `tdx_quote_td15ex` is affirmed, and `tdx_quote_outdated` verifies to Intel's root and is refused,
+  since its platform is below every TCB level.
+- **The suite failed where the runtime's filter names `open_tree_attr`.** libseccomp 2.6.0, under runc 1.5.2, does not know the
+  call, so the capability holds it, and `test_oci_payload_observes_the_filter` expected the EPERM. Under runc 1.6.1 with libseccomp
+  2.6.2 the filter kills the payload at the call, and two assertions failed on 3.14.9. The test takes either and says which.
+- **The toolchain install in `ci.yml` and `release.yml`** downloads the installer and then runs it. In `curl … | sh` a failed download is an
+  empty script, which succeeds, and the job stopped later at a missing `cyrius`.
+- The test, bench and fuzz programs, and two examples, end in `SYS_EXIT` rather than the literal 60, which is another call on agnos.
+  The suite's exit status is capped at 255, so 256 failures cannot read as none.
+
+### Changed
+
+- **`cstr_contains` goes through the stdlib's `strstr`**, which since cyrius 6.7.21 moves from one candidate to the next a word at a
+  time. The naive code scan, which is 107 such searches of one text, takes a fifth of the time (below). The roadmap said the stdlib
+  had nothing faster.
+- **cyrius 6.7.18 → 6.7.24**, and with it bayan 1.11.7, sakshi 2.7.1, sandhi 1.14.10 and sigil 3.14.9; ai-hwaccel 2.5.6 → 2.6.0
+  and samay 1.5.1 → 1.5.2, both optional. `[deps.sigil]` names 3.14.10. The build uses the snapshot's 3.14.9, which is the same
+  code on kavach's targets: 3.14.10 changes Windows builds alone (CLAUDE.md, hazard 4).
+- `build/kavach` with `CYRIUS_DCE=1` is 472,960 bytes on x86-64, from 2,283,544. It loads 447,720 bytes of code, from 1,198,032, and
+  its zero-filled static data is no longer in the file.
+- `dist/kavach.deps` names `bayan` too.
+
+### Documentation
+
+- **[ADR-012](docs/adr/012-user-and-agent-ids.md), proposed**: user ids and agent ids, held in userland and enforced by kavach. Nothing
+  of it is built, and its open questions are the maintainer's. The roadmap gains the identity surface it describes, ahead of 3.16.
+- The roadmap loses the sigil item and two recorded negatives that no longer hold (no faster search in the stdlib; read-only
+  slices), and gains the five secret patterns that waited for a regex engine. ADR-004 records that its regex and async items no
+  longer wait on the toolchain. `docs/guides/getting-started.md`, which still named cyrius 6.6.6, is current.
+
+### Tests
+
+- **`test_caches_outlive_a_scope`** (68 assertions, first of all the groups), **`test_a_quote_gives_back_its_memory`** (41),
+  **`test_what_a_caller_sets_is_kept_once`** (19), **`test_shared_state_is_behind_its_lock`** (12; a second thread makes each call
+  while the first holds its lock), **`test_attest_tdx_quote_v5`** (30, over eleven generated quotes), **`test_cstr_contains`** (12,
+  against a search written in the test, over 1,368 texts) and **`test_a_child_forked_beside_an_allocation_runs`** (5; a thread holds
+  the allocator's lock, so the fork meets it every time). `test_attest_real_intel_quotes` runs the two real v5 quotes.
+- **`test_attest_verifies_on_two_threads` gives each thread a quote of its own**, an SGX one that is affirmed and a TDX one that is
+  refused. Both had the same quote before, so a thread that read the other's mostly got the right answer. With the lock released
+  before the verification, in the SGX function, the TDX one or both, 20 runs each, the earlier test failed 5 of the 60 runs and
+  this one fails all 60. The code as it ships passes: 20 of 20 on x86-64, 10 of 10 on aarch64 under qemu.
+- **Mutants.** 120 changes to the new code, one at a time: a repair undone, or a condition, a lock or a free dropped, moved or turned
+  round. Each failed a test, crashed the suite or hung it. The memory fences before a table is published are not among them; no
+  test here sees one go.
+- `ATT_SGX_*` and `ATT_TDX_*` in `tests/attest_vectors.cyr` are sigil 3.14.9's fixtures, remade upstream in 3.14.1 with Intel's
+  Quoting Enclave identity. Two assertions that sigil refuses Intel's layout are gone with the fault.
+- `concurrent_runs_keep_their_own_results`, run alone 40 times on aarch64 under qemu 11.1.4 on a busy machine: 3.14.9 failed "nor its
+  exit code" 11 times and hung twice, and this release failed none and hung seven times. The hang is qemu's own, between its
+  mmap lock and its RCU lock when a threaded guest forks (roadmap). CI's qemu test step now stops a run after ten minutes, where
+  3.14.7 to 3.14.9 took 45 to 104 seconds, and starts the suite again, twice at most. A failed assertion, a crash, a missing
+  summary, or fewer than the 1,674 assertions 3.14.9 passed there fails the step at once; the last two passed it before, when
+  the suite exited 0. The native aarch64 job runs the same binary with one try.
+
+### Benchmarks
+
+3.14.9 as it shipped, built with cyrius 6.7.18, against this release. Ten interleaved runs a side, pinned to one CPU of a busy
+machine, the fastest iteration of each. The quote rows are ten more such runs, of those three benches alone:
+
+| | 3.14.9 | 3.14.10 |
+|---|---|---|
+| `code_scan_large_naive` | 7.41 ms | 1.18 ms |
+| `code_scan_large_ac` | 627 µs | 208 µs |
+| `gate_clean_output` | 422 µs | 90.4 µs |
+| `oci_spec_filtered` | 54.0 µs | 18.8 µs |
+| `audit_chain_record_to_tmpfs` | 18.2 µs | 11.3 µs |
+| `process_exec_large_output` | 312 ms | 136 ms |
+| `attest_sgx_quote` | 183 ms | 36.3 ms |
+| `attest_tdx_quote_p384` | 90.2 ms | 21.6 ms |
+| `attest_tdx_quote` | 192 ms | 36.5 ms |
+
+Most of it is the toolchain and its sigil. 3.14.9's sources built with 6.7.24 as well differ clearly from this release in two rows
+only, both through `cstr_contains`: `code_scan_large_naive` is 8.58 ms there and 1.57 ms here, and `process_exec_large_output` 174 ms
+and 130 ms. A quote costs the same with its scratch from the freelist: 36.4, 22.0 and 36.2 ms there, 36.9, 21.9 and 36.8 ms here, in
+the table's order. `process_exec_echo` read 27% slower than 3.14.9 in the ten runs, and 16% faster in thirty runs of the exec benches
+alone (3.32 ms to 2.80).
+
+`benches/bench-history.csv` has all 33 benches as `3.14.10`. That row is one run on the same busy machine, so it does not compare with
+the rows before it.
+
 ## [3.14.9] — 2026-11-08
 
 A capture now stores how many bytes it wrote. 3.11.7 made the externalization gate measure an artifact by its true length

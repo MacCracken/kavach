@@ -23,8 +23,9 @@
 # both CRLs are signed by their issuers and current; neither the PCK
 # certificate nor its CA is revoked; the PCK certificate's FMSPC and PCE-ID
 # are the TCB info's; the platform's SVNs select a TCB level (for TDX, the
-# TEE_TCB_SVN too, and the TDX module's identity); the QE report matches the QE
-# identity and its ISVSVN selects a QE TCB level. Every status must be one the
+# TEE_TCB_SVN too, and the TDX module's identity, and both again for a TD 1.5
+# report's TEE_TCB_SVN2, 3.14.10); the QE report matches the QE identity and
+# its ISVSVN selects a QE TCB level. Every status must be one the
 # policy accepts (`policy_attest_accept_tcb`; UpToDate only by default).
 # Revoked is never accepted.
 #
@@ -514,18 +515,6 @@ fn _kc_json_member(buf, len, key, out) {
     return 0;
 }
 
-# A growable arena for the parsed JSON trees, reset before each check.
-var _kc_json_alloc = 0;
-
-fn _kc_json_scratch() {
-    if (_kc_json_alloc == 0) {
-        _kc_json_alloc = arena_allocator_growable(65536);
-    } else {
-        reset_via(_kc_json_alloc);
-    }
-    return _kc_json_alloc;
-}
-
 fn _kc_get(obj, key) { return bayan_json_v_obj_get_by_cstr(obj, key); }
 
 # The integer at `obj.key`, or -1 when it is absent, not an integer, or negative.
@@ -583,6 +572,54 @@ fn _kc_status(obj) {
         return KAVACH_TCB_OUT_OF_DATE_CONFIGURATION_NEEDED;
     }
     if (_kc_is(obj, "tcbStatus", "Revoked") == 1) { return KAVACH_TCB_REVOKED; }
+    return 0;
+}
+
+# ---- a check's memory --------------------------------------------------------
+
+# An Allocator over the freelist that lists what it hands out, so what a check took
+# goes back whole when the check is done (3.14.10). None of it is asked of `alloc`: an
+# allocation scope of the caller's (`alloc_push`) would hold it until the scope's own
+# reset, and might be too small for it, and the heap would hold it for good. `held`,
+# 8 bytes of the caller's, is the head of the list. Returns 0 when `alloc` has no room
+# for the Allocator's own 40 bytes.
+fn _kc_pool_new(held) {
+    store64(held, 0);
+    return allocator_new(&_kc_pool_alloc, &_kc_pool_realloc, &_kc_pool_free, &_kc_pool_drop, held);
+}
+
+# `size` zeroed bytes, as `alloc` and an arena give them, behind the link to the block
+# handed out before.
+fn _kc_pool_alloc(held, size) {
+    if (size <= 0) { return 0; }
+    var b = fl_calloc(size + 8);
+    if (b == 0) { return 0; }
+    store64(b, load64(held));
+    store64(held, b);
+    return b + 8;
+}
+
+# A larger block with the old one's bytes. The old one stays listed.
+fn _kc_pool_realloc(held, old, old_size, size) {
+    var b = _kc_pool_alloc(held, size);
+    if (b == 0) { return 0; }
+    if (old_size > size) { old_size = size; }
+    if (old != 0) { memcpy(b, old, old_size); }
+    return b;
+}
+
+# Nothing goes back alone.
+fn _kc_pool_free(held, ptr) { return 0; }
+
+# Give back every block.
+fn _kc_pool_drop(held) {
+    var b = load64(held);
+    while (b != 0) {
+        var next = load64(b);
+        fl_free(b);
+        b = next;
+    }
+    store64(held, 0);
     return 0;
 }
 
@@ -858,12 +895,16 @@ fn _kc_qe_status(ident, qe_report) {
 # ---- the check -------------------------------------------------------------
 
 # What `kavach_collateral_check` found, for the result's details:
-# +0 the platform's status, +8 the TDX module's (0 for SGX), +16 the QE's.
-var _kc_found[24];
+# +0 the platform's status, +8 the TDX module's (0 for SGX), +16 the QE's; and for a
+# TD 1.5 report, +24 the platform's and +32 the module's by the TCB it runs now (0
+# for any other quote).
+var _kc_found[5];
 
 fn kavach_collateral_platform_status() { return load64(&_kc_found); }
 fn kavach_collateral_module_status() { return load64(&_kc_found + 8); }
 fn kavach_collateral_qe_status() { return load64(&_kc_found + 16); }
+fn _kc_now_platform_status() { return load64(&_kc_found + 24); }
+fn _kc_now_module_status() { return load64(&_kc_found + 32); }
 
 # Evaluate collateral `c` for a quote that has verified to `root`. `tdx` is 1
 # for a TDX quote. `pem`, `pem_len` the quote's PCK chain; `qe_report` its QE
@@ -872,7 +913,29 @@ fn kavach_collateral_qe_status() { return load64(&_kc_found + 16); }
 # passes, or the reason. `arena` is the attestation scratch.
 fn kavach_collateral_check(c, root, root_der, root_len, tdx, pem, pem_len, qe_report,
   tee_tcb_svn, mrsignerseam, seamattr, accept, now, arena) {
-    memset(&_kc_found, 0, 24);
+    return _kc_check(c, root, root_der, root_len, tdx, pem, pem_len, qe_report,
+      tee_tcb_svn, 0, mrsignerseam, seamattr, accept, now, arena);
+}
+
+# The same, with TEE_TCB_SVN2 of a TD 1.5 report (3.14.10; 0 when the report has
+# none): the TDX TCB the platform runs now, which a module update that keeps running
+# TDs moves away from the one the TD was launched under. What the last check found is
+# cleared before anything can fail, so no result carries another quote's status. The
+# JSON trees are the check's own, `ja`'s, and go back when it is done.
+fn _kc_check(c, root, root_der, root_len, tdx, pem, pem_len, qe_report,
+  tee_tcb_svn, tee_tcb_svn2, mrsignerseam, seamattr, accept, now, arena) {
+    memset(&_kc_found, 0, 40);
+    var held[8];
+    var ja = _kc_pool_new(&held);
+    if (ja == 0) { return "out of attestation scratch"; }
+    var why = _kc_check_in(ja, c, root, root_der, root_len, tdx, pem, pem_len, qe_report,
+      tee_tcb_svn, tee_tcb_svn2, mrsignerseam, seamattr, accept, now, arena);
+    _kc_pool_drop(&held);
+    return why;
+}
+
+fn _kc_check_in(ja, c, root, root_der, root_len, tdx, pem, pem_len, qe_report,
+  tee_tcb_svn, tee_tcb_svn2, mrsignerseam, seamattr, accept, now, arena) {
     if (kavach_collateral_complete(c) == 0) { return "the policy carries no collateral"; }
     # The quote's PCK chain: the leaf, then the CA that issued it.
     var qcerts[32];
@@ -942,7 +1005,6 @@ fn kavach_collateral_check(c, root, root_der, root_len, tdx, pem, pem_len, qe_re
     }
 
     # The TCB info.
-    var ja = _kc_json_scratch();
     var pk = x509_cert_pubkey(signer);
     var info = _kc_signed_member(AttestCollateral_tcb_info(c), AttestCollateral_tcb_info_len(c), "tcbInfo", pk, ja);
     if (info == 0) { return "the TCB info's signature does not verify"; }
@@ -970,6 +1032,15 @@ fn kavach_collateral_check(c, root, root_der, root_len, tdx, pem, pem_len, qe_re
     if (ps < 0) { return "the TCB info does not parse"; }
     if (ps == 0) { return "the platform is below every TCB level"; }
     store64(&_kc_found, ps);
+    if (tee_tcb_svn2 != 0) {
+        var now_ms = _kc_module_status(info, tee_tcb_svn2, mrsignerseam, seamattr);
+        if (now_ms > 64) { return now_ms; }
+        var now_ps = _kc_platform_status(info, 1, tee_tcb_svn2);
+        if (now_ps < 0) { return "the TCB info does not parse"; }
+        if (now_ps == 0) { return "the platform is now below every TCB level"; }
+        store64(&_kc_found + 24, now_ps);
+        store64(&_kc_found + 32, now_ms);
+    }
 
     # The QE identity.
     var ident = _kc_signed_member(AttestCollateral_qe_identity(c), AttestCollateral_qe_identity_len(c),
@@ -990,6 +1061,10 @@ fn kavach_collateral_check(c, root, root_der, root_len, tdx, pem, pem_len, qe_re
     var ok = (accept | KAVACH_TCB_UP_TO_DATE) & (KAVACH_TCB_REVOKED - 1);
     if ((ps & ok) == 0) { return "the platform's TCB status is not accepted"; }
     if (tdx == 1 && (load64(&_kc_found + 8) & ok) == 0) { return "the TDX module's TCB status is not accepted"; }
+    if (tee_tcb_svn2 != 0) {
+        if ((_kc_now_platform_status() & ok) == 0) { return "the platform's TCB status now is not accepted"; }
+        if ((_kc_now_module_status() & ok) == 0) { return "the TDX module's TCB status now is not accepted"; }
+    }
     if ((qs & ok) == 0) { return "the QE's TCB status is not accepted"; }
     return 0;
 }
