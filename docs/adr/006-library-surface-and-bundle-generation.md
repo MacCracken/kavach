@@ -305,3 +305,9 @@ with nous; `audit_chain_len` with t-ron). None of those repos is co-resident
 with kavach in any consumer today, and renaming public API is a breaking change,
 so they are on the roadmap rather than in a patch release.
 
+
+## Amendment — a third profile, and a second target (v3.14.11, 2026-12-31)
+
+`[lib.wasm]` generates `dist/kavach-wasm.cyr`: running a WASM module and what that stands on. It is the first bundle for Windows as
+well as Linux, so `scripts/check-bundles.py` compiles it for both, and `scripts/check-symbols.py` holds its names to the stdlib's
+Windows peers too. What it carries, and what holds a module there, is [ADR-015](015-the-wasm-profile-and-windows.md).

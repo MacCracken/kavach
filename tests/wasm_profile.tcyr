@@ -1,0 +1,865 @@
+# The `[lib.wasm]` profile (3.14.11): what running a module needs, on Linux and Windows.
+#
+#   cyrius test tests/wasm_profile.tcyr
+#   cyrius test --win tests/wasm_profile.tcyr          # under wine
+#
+# ⚠ WASMTIME IS PLAYED BY THIS PROGRAM. Started as kavach starts wasmtime, `<self> run <options>
+# -- <module>`, it does what the module's text says (`stand_in`), and otherwise it is the suite,
+# which names itself with `wasm_binary_set`. So a run is caught, stopped and held here the same on
+# each target with no wasmtime installed. What this cannot show is that a real wasmtime.exe starts
+# and takes these options: none was tried. tests/kavach.tcyr runs the real one, on Linux.
+#
+# ⚠ Under wine 11.23 a prefix can stick for good: at some point every new process, wine's own `cmd`
+# too, waits for a mutex of its fonts (`__WINE_FONT_MUTEX__`) that nobody gives back. Then the runs
+# here end one by one at their deadline, 137 and out of time. `wineserver -k` cures it.
+
+include "src/util.cyr"
+include "src/error.cyr"
+include "src/sys_error.cyr"
+include "src/security.cyr"
+include "src/backend.cyr"
+include "src/policy.cyr"
+include "src/lifecycle.cyr"
+include "src/scanning_runtime.cyr"
+include "src/cgroup.cyr"
+include "src/confine.cyr"
+include "src/win_capture.cyr"
+include "src/backend_dispatch.cyr"
+include "src/backend_wasm.cyr"
+
+# ---- the stand-in ----------------------------------------------------------
+
+fn _w_out(fd, s) {
+    sys_write(fd, s, strlen(s));
+    return 0;
+}
+
+# Write `n` bytes of 'x' to `fd`. 0, or -1 when a write failed.
+fn _w_flood(fd, n) {
+    var block[4096];
+    memset(&block, 120, 4096);
+    while (n > 0) {
+        var w = sys_write(fd, &block, 4096);
+        if (w <= 0) { return 0 - 1; }
+        n = n - w;
+    }
+    return 0;
+}
+
+# What a module whose text is `mode` does, as wasmtime's process would. Its exit code.
+fn stand_in_does(mode) {
+    var buf[4096];
+    if (streq(mode, "echo") == 1) {
+        var heard = 0;
+        while (1 == 1) {
+            var n = sys_read(0, &buf, 4096);
+            if (n <= 0) { break; }
+            heard = heard + n;
+            var at = 0;
+            while (at < n) {
+                var w = sys_write(1, &buf + at, n - at);
+                if (w <= 0) { return 9; }
+                at = at + w;
+            }
+        }
+        _w_out(2, "heard ");
+        var len = fmt_int_buf(heard, &buf);
+        sys_write(2, &buf, len);
+        return 0;
+    }
+    if (streq(mode, "fail") == 1) {
+        _w_out(1, "half");
+        _w_out(2, "no good");
+        return 3;
+    }
+    if (streq(mode, "wait") == 1) {
+        _w_out(1, "begun");
+        kv_sleep_ms(60000);
+        return 0;
+    }
+    # Says nothing more, and stays: its outputs are at their end long before it is.
+    if (streq(mode, "shut") == 1) {
+        sys_close(1);
+        sys_close(2);
+        kv_sleep_ms(60000);
+        return 0;
+    }
+    if (streq(mode, "flood") == 1) {
+        if (_w_flood(1, 3000000) != 0) { return 9; }
+        return 0;
+    }
+    if (streq(mode, "complain") == 1) {
+        if (_w_flood(2, 200000) != 0) { return 9; }
+        return 5;
+    }
+    if (streq(mode, "deaf") == 1) { return 0; }
+    if (streq(mode, "args") == 1) {
+        for (var i = 0; i < argc(); i += 1) {
+            _w_out(1, "[");
+            _w_out(1, argv(i));
+            _w_out(1, "]");
+        }
+        return 0;
+    }
+    # What it was given besides its arguments: a variable or two of kavach's environment, and the
+    # descriptor whose number is on its stdin.
+    if (streq(mode, "inherit") == 1) {
+        if (getenv("PATH") != 0) { _w_out(1, "PATH "); }
+        if (getenv("HOME") != 0) { _w_out(1, "HOME "); }
+        if (getenv("SystemRoot") != 0) { _w_out(1, "SystemRoot "); }
+        var n = sys_read(0, &buf, 32);
+        var fd = 0;
+        for (var i = 0; i < n; i += 1) { fd = fd * 10 + load8(&buf + i) - 48; }
+        var got = sys_read(fd, &buf, 6);
+        if (got > 0) { _w_out(1, "the file "); }
+        _w_out(1, "end");
+        return 0;
+    }
+    # Starts itself once more, to write a file in a second's time, and leaves.
+    #ifdef CYRIUS_TARGET_WIN
+    if (streq(mode, "leave") == 1) {
+        var t, child = spawn(argv(0), "late", "kavach-t-late");
+        if (t != Ok) { return 8; }
+        return 0;
+    }
+    #endif
+    _w_out(2, "a module that is none");
+    return 7;
+}
+
+fn stand_in() {
+    var mode[64];
+    var n = file_read_all(argv(argc() - 1), &mode, 63);
+    if (n < 0) { return 6; }
+    store8(&mode + n, 0);
+    return stand_in_does(&mode);
+}
+
+# ---- the suite's own tools -------------------------------------------------
+
+var _self = 0;
+
+# This program's own path.
+fn _w_self() {
+    #ifdef CYRIUS_TARGET_WIN
+    var wide = alloc(65536);
+    return _win_u8_from_wide(wide, sys_self_exe_w(wide, 32768));
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var p = alloc(4096);
+    var n = sys_readlink("/proc/self/exe", p, 4095);
+    if (n < 0) { return 0; }
+    store8(p + n, 0);
+    return p;
+    #endif
+}
+
+# A path for one of this run's files: in /tmp, or on Windows in the current folder.
+var _run_id = 0;
+fn _w_path(name) {
+    var dir = "/tmp/";
+    #ifdef CYRIUS_TARGET_WIN
+    dir = "";
+    #endif
+    var p = alloc(strlen(dir) + 10 + 16 + 1 + strlen(name) + 1);
+    var at = strlen(dir);
+    memcpy(p, dir, at);
+    memcpy(p + at, "kavach-tw-", 10);
+    memcpy(p + at + 10, _run_id, 16);
+    store8(p + at + 26, 45);
+    memcpy(p + at + 27, name, strlen(name) + 1);
+    return p;
+}
+
+# A module that has the stand-in do `mode`.
+fn _w_module(mode) {
+    var p = _w_path(mode);
+    file_write_all(p, mode, strlen(mode));
+    return p;
+}
+
+# The files a run of the suite makes.
+fn _w_clean() {
+    var v = vec_new();
+    vec_push(v, "echo");
+    vec_push(v, "fail");
+    vec_push(v, "wait");
+    vec_push(v, "shut");
+    vec_push(v, "flood");
+    vec_push(v, "complain");
+    vec_push(v, "deaf");
+    vec_push(v, "args");
+    vec_push(v, "inherit");
+    vec_push(v, "leave");
+    vec_push(v, "secret");
+    vec_push(v, "copy of the program");
+    vec_push(v, "other");
+    vec_push(v, "plain");
+    vec_push(v, "c\xc3\xb6py \xe6\x97\xa5");
+    for (var i = 0; i < vec_len(v); i += 1) { xunlink(_w_path(vec_get(v, i))); }
+    return 0;
+}
+
+# A config for the stand-in, from allocator `al`: policy_minimal, `ms` for the time.
+fn _w_config(al, ms, input, n) {
+    var c = config_new_a(al);
+    config_backend(c, KavachBackend.WASM);
+    config_policy(c, policy_minimal_a(al));
+    config_timeout_ms(c, ms);
+    config_stdin(c, input, n);
+    return c;
+}
+
+# Run the stand-in's `mode`, for at most `ms`, with `n` bytes at `input` as its stdin.
+fn _w_run(mode, ms, input, n) {
+    var box = sandbox_create(_w_config(0, ms, input, n));
+    if (box == 0) { return backend_error_result("no sandbox"); }
+    var r = wasm_exec(box, _w_module(mode));
+    sandbox_destroy(box);
+    return r;
+}
+
+# `n` bytes of a pattern with every byte value in it.
+fn _w_pattern(n) {
+    var p = alloc(n + 1);
+    for (var i = 0; i < n; i += 1) { store8(p + i, (i * 7 + i / 251) & 255); }
+    return p;
+}
+
+# ---- tests -----------------------------------------------------------------
+
+fn test_a_module_is_run_and_heard() {
+    test_group("a_module_is_run_and_heard");
+    var r = _w_run("echo", 10000, "hello \0 there", 13);
+    assert_eq(ExecResult_exit_code(r), 0, "it ran and ended well");
+    assert_eq(ExecResult_timed_out(r), 0, "in time");
+    assert_eq(exec_result_is_diagnostic(r), 0, "and this is its output, not kavach's words");
+    assert_eq(exec_result_stdout_len(r), 13, "all of its input came back");
+    assert_eq(memeq(ExecResult_stdout(r), "hello \0 there", 13), 1, "byte for byte, past a NUL");
+    assert_eq(streq(ExecResult_stderr(r), "heard 13"), 1, "its stderr is a stream of its own");
+
+    var none = _w_run("echo", 10000, "", 0);
+    assert_eq(ExecResult_exit_code(none), 0, "an empty stdin is at its end at once");
+    assert_eq(exec_result_stdout_len(none), 0, "so nothing comes back");
+    assert_eq(streq(ExecResult_stderr(none), "heard 0"), 1, "and nothing was heard");
+
+    var bad = _w_run("fail", 10000, "", 0);
+    assert_eq(ExecResult_exit_code(bad), 3, "a module that fails says so by its exit code");
+    assert_eq(streq(ExecResult_stdout(bad), "half"), 1, "with what it had written");
+    assert_eq(streq(ExecResult_stderr(bad), "no good"), 1, "and what it had to say");
+    return 0;
+}
+
+fn test_large_streams_do_not_deadlock() {
+    test_group("large_streams_do_not_deadlock");
+    # Far more than a pipe holds, each way at once.
+    var n = 700000;
+    var p = _w_pattern(n);
+    var r = _w_run("echo", 30000, p, n);
+    assert_eq(ExecResult_exit_code(r), 0, "it ended by itself");
+    assert_eq(exec_result_stdout_len(r), n, "every byte came back");
+    assert_eq(memeq(ExecResult_stdout(r), p, n), 1, "as it was");
+
+    var deaf = _w_run("deaf", 30000, p, n);
+    assert_eq(ExecResult_exit_code(deaf), 0, "one that reads nothing and leaves harms nobody");
+    assert_eq(ExecResult_timed_out(deaf), 0, "nor is it waited for");
+    return 0;
+}
+
+fn test_one_that_says_too_much() {
+    test_group("one_that_says_too_much");
+    var r = _w_run("flood", 30000, "", 0);
+    assert_eq(exec_result_stdout_len(r), 1048575, "stdout is cut off at 1 MiB less one");
+    assert_neq(ExecResult_exit_code(r), 0, "and its next write fails, so it does not end well");
+    assert_eq(ExecResult_timed_out(r), 0, "at once, and not at the deadline");
+    var e = _w_run("complain", 30000, "", 0);
+    assert_eq(exec_result_stderr_len(e), 65535, "stderr is cut off at 64 KiB less one");
+    assert_eq(ExecResult_exit_code(e), 5, "but what it still has to say does not stop it");
+    return 0;
+}
+
+fn test_the_deadline_ends_it() {
+    test_group("the_deadline_ends_it");
+    var t0 = mono_now_ns();
+    var r = _w_run("wait", 700, "", 0);
+    var took = (mono_now_ns() - t0) / 1000000;
+    assert_eq(ExecResult_timed_out(r), 1, "one that waits too long is out of time");
+    assert_eq(ExecResult_exit_code(r), 137, "and was killed");
+    assert(took >= 600 && took < 20000, "when its time was up, and not a minute later");
+    assert_eq(streq(ExecResult_stdout(r), "begun"), 1, "what it had said by then is kept");
+
+    t0 = mono_now_ns();
+    var s = _w_run("shut", 700, "", 0);
+    took = (mono_now_ns() - t0) / 1000000;
+    assert_eq(ExecResult_timed_out(s), 1, "closing its outputs does not get it more time");
+    assert(took < 20000, "nor hold its caller");
+    return 0;
+}
+
+# How often `needle` is in `text`.
+fn _w_count(text, needle) {
+    var n = 0;
+    var at = 0;
+    while (1 == 1) {
+        var i = strstr(text + at, needle);
+        if (i < 0) { return n; }
+        n = n + 1;
+        at = at + i + strlen(needle);
+    }
+    return n;
+}
+
+fn test_its_arguments_arrive() {
+    test_group("its_arguments_arrive");
+    var c = _w_config(0, 10000, "", 0);
+    config_fuel(c, 12345);
+    config_wasm_max_tables(c, 4);
+    var dir = "/srv/a place with \"quotes\"";
+    #ifdef CYRIUS_TARGET_WIN
+    dir = "C:\\a place\\that ends in one\\";
+    #endif
+    config_workdir(c, dir);
+    # A blank in the module's name, which a command line has to carry over.
+    var module = _w_path("copy of the program");
+    file_write_all(module, "args", 4);
+    var r = wasm_exec(sandbox_create(c), module);
+    assert_eq(ExecResult_exit_code(r), 0, "it ran");
+    var out = ExecResult_stdout(r);
+    assert_eq(_w_count(out, "][run]"), 1, "wasmtime's own verb comes first");
+    assert_eq(_w_count(out, "[-W][max-memory-size=67108864]"), 1, "a memory limit nobody named is still there");
+    assert_eq(_w_count(out, "[-W][fuel=12345]"), 1, "with the fuel");
+    assert_eq(_w_count(out, "[-W][max-tables=4]"), 1, "a store limit");
+    assert_eq(_w_count(out, "[-W][trap-on-grow-failure=y]"), 1, "and the trap");
+    assert_eq(_w_count(out, str_cstr(str_cat(str_cat(str_from("[--dir]["), str_from(dir)), str_from("]")))), 1,
+      "a folder's name is one argument, blanks, quotes and all");
+    assert_eq(_w_count(out, str_cstr(str_cat(str_cat(str_from("[--]["), str_from(module)), str_from("]")))), 1,
+      "and so is the module's, the last one");
+    #ifdef CYRIUS_TARGET_WIN
+    assert_eq(_w_count(out, "[-C][cache=n]"), 1, "no cache is written on Windows");
+    #endif
+    xunlink(module);
+    return 0;
+}
+
+fn test_it_inherits_nothing() {
+    test_group("it_inherits_nothing");
+    var path = _w_path("secret");
+    file_write_all(path, "secret", 6);
+    # A file this program has open, and has marked for whatever it starts to have too.
+    var fd = file_open(path, O_RDONLY, 0);
+    assert(fd >= 0, "a file is open here");
+    #ifdef CYRIUS_TARGET_WIN
+    syscall(0xF003, fd, 1, 1);                              # SetHandleInformation: inheritable
+    #endif
+    var num[24];
+    var n = fmt_int_buf(fd, &num);
+    var r = _w_run("inherit", 10000, &num, n);
+    assert_eq(ExecResult_exit_code(r), 0, "it ran");
+    #ifdef CYRIUS_TARGET_WIN
+    assert_eq(streq(ExecResult_stdout(r), "SystemRoot end"), 1, "SystemRoot, and no more of the environment; no file");
+    # The same handle does reach a program started without a list of what it may have.
+    var args = vec_new();
+    vec_push(args, _self);
+    vec_push(args, "holds");
+    store8(&num + n, 0);
+    vec_push(args, &num);
+    var got[256];
+    var st[16];
+    assert_eq(exec_capture_status(args, &got, 255, &st), 4, "(the control can read the file)");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    assert_eq(streq(ExecResult_stdout(r), "end"), 1, "no environment, and not the file");
+    #endif
+    file_close(fd);
+    return 0;
+}
+
+# How many descriptors, or on Windows handles, this program has open.
+fn _w_open_things() {
+    #ifdef CYRIUS_TARGET_WIN
+    # Each value a handle can have, asked whether it is one: wine's GetProcessHandleCount says 0.
+    var ask = syscall(0xF014, syscall(0xF013, "kernel32.dll"), "GetHandleInformation");
+    var held = 0;
+    for (var h = 4; h < 8192; h += 4) {
+        var flags = 0;
+        held = held + ((callptr(ask, h, &flags) & 0xFFFFFFFF) != 0);
+    }
+    return held;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var open = 0;
+    for (var fd = 0; fd < 1024; fd += 1) { open = open + (sys_fcntl(fd, 1, 0) >= 0); }   # F_GETFD
+    return open;
+    #endif
+}
+
+fn test_a_wasmtime_is_named() {
+    test_group("a_wasmtime_is_named");
+    assert_eq(streq(_wasm_binary_path(), _self), 1, "the one that was named is the one there is");
+
+    # A copy of this program, as a game brings its wasmtime along.
+    var own = _w_path("copy of the program");
+    var size = _w_copy(_self, own);
+    assert(size > 1000, "a copy is made");
+    var whole = _w_whole(own);
+    var name = alloc(strlen(whole) + 1);
+    memcpy(name, whole, strlen(whole) + 1);
+    assert_eq(wasm_binary_set(name), 0, "a program names it by its whole path");
+    memset(name, 65, strlen(name));
+    assert_eq(streq(_wasm_binary_path(), whole), 1, "which kavach keeps for itself");
+    assert_eq(wasm_health(0), 1, "there is one");
+    var c = _w_run("args", 10000, "", 0);
+    assert_eq(ExecResult_exit_code(c), 0, "modules run on it");
+    assert_eq(_w_count(ExecResult_stdout(c), whole), 1, "and on no other");
+    var many = 0;
+    var held = _w_open_things();
+    for (var i = 0; i < 40; i += 1) {
+        var one = _w_run("deaf", 10000, "", 0);
+        if (ExecResult_exit_code(one) == 0) { many = many + 1; }
+        else { _w_tell(one); }
+    }
+    assert_eq(many, 40, "again and again");
+    assert(_w_open_things() - held < 20, "and they leave nothing open");
+
+    # What is refused, and that a refusal leaves none.
+    var plain = _w_path("plain");
+    file_write_all(plain, "no program", 10);
+    _w_refused(_w_whole(plain), "a file that is no program");
+    _w_refused(_w_whole(_w_path("missing")), "a file that is not there");
+    _w_refused("wasmtime", "a bare name");
+    _w_refused("./wasmtime", "a path from the current folder");
+    _w_refused("", "no path at all");
+    #ifdef CYRIUS_TARGET_WIN
+    _w_refused(own, "a program that is there, by its path from the current folder");
+    _w_refused("C:\\windows", "a folder");
+    _w_refused("C:wasmtime.exe", "a path from a drive's current folder");
+    _w_refused("\\windows\\system32\\cmd.exe", "a path from the current drive");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    _w_refused("/usr", "a folder");
+    #endif
+    var long = alloc(5001);
+    memset(long, 47, 5000);
+    store8(long + 5000, 0);
+    _w_refused(long, "a path that is too long");
+
+    assert_eq(wasm_binary_set(0), 0, "0 takes the name back");
+    assert_eq(_wasm_set, 0, "and kavach looks again where it always did");
+    assert_eq(wasm_binary_set(_self), 0, "and the first one is named again");
+    xunlink(own);
+    return 0;
+}
+
+# `path` cannot be named, and then there is no wasmtime at all.
+fn _w_refused(path, what) {
+    var before = wasm_binary_set(_self);
+    assert_eq(before + wasm_binary_set(path), 0 - 1, what);
+    assert_eq(wasm_health(0), 0, "...and none is there instead");
+    var bare = kv_alloc_a(0, SANDBOX_SIZE);
+    memset(bare, 0, SANDBOX_SIZE);
+    Sandbox_set_config(bare, _w_config(0, 10000, "", 0));
+    var r = wasm_exec(bare, _w_module("deaf"));
+    assert_eq(exec_result_is_diagnostic(r), 1, "...so a run says why it cannot be");
+    assert_eq(cstr_contains(ExecResult_stderr(r), "wasm_binary_set"), 1, "...and names the call");
+    return 0;
+}
+
+# `path` from the root, for one of this suite's files.
+fn _w_whole(path) {
+    #ifdef CYRIUS_TARGET_WIN
+    # They are in the current folder: next to a file whose handle knows its whole path.
+    _kv_win_calls();
+    var probe = _w_path("plain");
+    file_write_all(probe, "no program", 10);
+    var h = file_open(probe, O_RDONLY, 0);
+    var wide = alloc(65536);
+    var n = callptr(_kv_win_final_path, h, wide, 32768, 0) & 0xFFFFFFFF;
+    file_close(h);
+    var at = _win_u8_from_wide(wide + 8, n - 4);
+    var end = strlen(at);
+    while (end > 0 && load8(at + end - 1) != 92) { end = end - 1; }
+    var whole = alloc(end + strlen(path) + 1);
+    memcpy(whole, at, end);
+    memcpy(whole + end, path, strlen(path) + 1);
+    return whole;
+    #endif
+    return path;
+}
+
+# Copy the program at `from` to `to`, to be run. Returns its size, or -1.
+fn _w_copy(from, to) {
+    var a = file_open(from, O_RDONLY, 0);
+    if (a < 0) { return 0 - 1; }
+    var b = file_open(to, O_WRONLY | O_CREAT | O_TRUNC, 493);
+    if (b < 0) { return 0 - 1; }
+    var buf = alloc(65536);
+    var size = 0;
+    while (1 == 1) {
+        var n = sys_read(a, buf, 65536);
+        if (n <= 0) { break; }
+        if (sys_write(b, buf, n) != n) { return 0 - 1; }
+        size = size + n;
+    }
+    file_close(a);
+    file_close(b);
+    return size;
+}
+
+# A path is UTF-8 here and UTF-16 there, where a folder can have any name its user has.
+fn test_a_name_in_other_letters() {
+    test_group("a_name_in_other_letters");
+    var name = _w_path("c\xc3\xb6py \xe6\x97\xa5");
+    if (_w_copy(_self, name) < 1000) {
+        assert_skip("this host makes no file of that name (wine in the C locale does not)");
+        return 0;
+    }
+    var whole = _w_whole(name);
+    assert_eq(wasm_binary_set(whole), 0, "a program whose name is not ASCII is named");
+    assert_eq(streq(_wasm_binary_path(), whole), 1, "by the same bytes");
+    var c = _w_run("args", 10000, "", 0);
+    assert_eq(_w_count(ExecResult_stdout(c), whole), 1, "and run, and knows its name");
+    assert_eq(wasm_binary_set(_self), 0, "and the first one is named again");
+    file_write_all(name, "args", 4);
+    c = wasm_exec(sandbox_create(_w_config(0, 10000, "", 0)), name);
+    assert_eq(_w_count(ExecResult_stdout(c), name), 1, "and so can a module's be");
+    xunlink(name);
+    return 0;
+}
+
+fn test_what_was_checked_is_what_runs() {
+    test_group("what_was_checked_is_what_runs");
+    var own = _w_whole(_w_path("copy of the program"));
+    var other = _w_whole(_w_path("other"));
+    _w_copy(_self, own);
+    assert_eq(wasm_binary_set(own), 0, "a copy is named");
+
+    # Somebody puts another program where it is.
+    file_write_all(other, "#!/bin/sh\necho swapped\n", 23);
+    #ifdef CYRIUS_TARGET_LINUX
+    sys_chmod(other, 493);
+    assert_eq(file_rename(other, own), 0, "on Linux that can be done");
+    var r = _w_run("fail", 10000, "", 0);
+    assert_eq(ExecResult_exit_code(r), 3, "but the one that was checked runs");
+    assert_eq(streq(ExecResult_stdout(r), "half"), 1, "...and the other does not");
+    xunlink(own);
+    assert_eq(ExecResult_exit_code(_w_run("fail", 10000, "", 0)), 3, "nor does it matter that the path is gone");
+
+    # A consumer closes what it does not know, and opens something else: a program too, and on the
+    # same file system.
+    var held = _wasm_set_fd;
+    sys_close(held);
+    file_write_all(other, "#!/bin/sh\necho swapped\n", 23);
+    sys_chmod(other, 493);
+    var taken = file_open(other, O_RDONLY, 0);
+    kv_dup2(taken, held);
+    var lost = _w_run("fail", 10000, "", 0);
+    assert_eq(exec_result_is_diagnostic(lost), 1, "a descriptor that is another file by now is not run");
+    assert_eq(ExecResult_exit_code(lost), 1, "...and nothing else is");
+    assert_eq(wasm_binary_set(_self), 0, "one can be named again");
+    assert(sys_fcntl(held, 1, 0) >= 0, "...and what is not kavach's any more is not closed by it");
+    sys_close(held);
+    sys_close(taken);
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    assert_neq(file_rename(other, own), 0, "on Windows nobody can put another there");
+    assert_neq(xunlink(own), 0, "nor take it away");
+    var w = file_open(own, O_WRONLY, 0);
+    assert(w < 0, "nor write to it");
+    if (w >= 0) { file_close(w); }
+    assert_eq(ExecResult_exit_code(_w_run("fail", 10000, "", 0)), 3, "and it runs");
+    assert_eq(wasm_binary_set(_self), 0, "until another is named");
+    assert_eq(xunlink(own), 0, "and then it can go");
+    #endif
+    xunlink(other);
+    return 0;
+}
+
+# An Allocator that hands out its arena's blocks full of 0xAA, as a reset arena's are full of the
+# last run's bytes, or refuses each one.
+var _aa_arena = 0;
+var _aa_refuses = 0;
+fn _aa_alloc(state, size): i64 {
+    if (_aa_refuses == 1) { return 0; }
+    var p = arena_alloc(_aa_arena, size);
+    if (p != 0) { memset(p, 0xAA, size); }
+    return p;
+}
+fn _aa_reset(state): i64 { return arena_reset(_aa_arena); }
+fn _aa_free(state, p): i64 { return 0; }
+
+# What came of a run that should have gone well, for whoever reads the log.
+fn _w_tell(r) {
+    _w_out(1, "  a run went wrong: exit ");
+    print_num(ExecResult_exit_code(r));
+    _w_out(1, ", timed out ");
+    print_num(ExecResult_timed_out(r));
+    _w_out(1, ", stdout ");
+    print_num(exec_result_stdout_len(r));
+    _w_out(1, " bytes, after ");
+    print_num(ExecResult_duration_ms(r));
+    _w_out(1, " ms: ");
+    _w_out(1, ExecResult_stderr(r));
+    _w_out(1, "\n");
+    return 0;
+}
+
+fn _w_scoped_run(al, module) {
+    var c = _w_config(al, 10000, "hello", 5);
+    config_fuel(c, 1000);
+    var box = sandbox_create(c);
+    var r = wasm_exec(box, module);
+    var ok = 0;
+    if (ExecResult_exit_code(r) == 0 && exec_result_stdout_len(r) == 5) { ok = 1; }
+    if (ok == 1 && streq(ExecResult_stderr(r), "heard 5") == 1 && streq(ExecResult_stdout(r), "hello") == 1) { ok = 2; }
+    if (ok != 2) { _w_tell(r); }
+    sandbox_destroy(box);
+    return ok;
+}
+
+fn test_a_run_gives_back_its_memory() {
+    test_group("a_run_gives_back_its_memory");
+    var module = _w_module("echo");
+    # 1,000 runs, as kiran's issue has it. Under wine a process takes a hundred times as long.
+    var runs = 1000;
+    #ifdef CYRIUS_TARGET_WIN
+    runs = 40;
+    #endif
+    var al = arena_allocator_growable(4096);
+    assert_eq(_w_scoped_run(al, module), 2, "a run from an arena is a run");
+    reset_via(al);
+    var used = alloc_used();
+    var good = 0;
+    for (var i = 0; i < runs; i += 1) {
+        good = good + (_w_scoped_run(al, module) == 2);
+        reset_via(al);
+    }
+    assert_eq(alloc_used() - used, 0, "and 1,000 of them leave nothing on the heap");
+    assert_eq(good, runs, "each as good as the first");
+
+    # Without one they stay, as they always did, which is what the measure has to see.
+    used = alloc_used();
+    for (var i = 0; i < 5; i += 1) { _w_scoped_run(0, module); }
+    assert(alloc_used() - used > 5000, "(without an allocator, a kilobyte and more for each)");
+
+    # Nothing in a run relies on memory that is zero, which an arena's is once.
+    _aa_arena = arena_new_growable(4096);
+    var aa = allocator_new(&_aa_alloc, 0, &_aa_free, &_aa_reset, 0);
+    assert_eq(_w_scoped_run(aa, module), 2, "a run on blocks full of 0xAA is the same run");
+    reset_via(aa);
+
+    # A block that is refused is not a limit that is dropped.
+    _aa_refuses = 1;
+    var c = _w_config(aa, 10000, "", 0);
+    config_fuel(c, 777);
+    var r = wasm_exec(sandbox_create(c), _w_module("args"));
+    assert_eq(ExecResult_exit_code(r), 0, "an allocator that refuses all still has its run");
+    assert_eq(_w_count(ExecResult_stdout(r), "[-W][fuel=777]"), 1, "with every limit in its argv");
+    assert_eq(_w_count(ExecResult_stdout(r), "[-W][max-memory-size=67108864]"), 1, "...the memory's too");
+    _aa_refuses = 0;
+
+    # A vec that outgrows its first 16 slots half on the arena, half refused.
+    var v = kv_vec_new_a(aa);
+    for (var i = 0; i < 16; i += 1) { kv_vec_push_a(aa, v, i); }
+    _aa_refuses = 1;
+    for (var i = 16; i < 100; i += 1) { kv_vec_push_a(aa, v, i); }
+    _aa_refuses = 0;
+    var right = 0;
+    for (var i = 0; i < vec_len(v); i += 1) { right = right + (vec_get(v, i) == i); }
+    assert_eq(right, 100, "a vec whose allocator gives out goes on, whole");
+    return 0;
+}
+
+fn test_what_a_refusal_costs() {
+    test_group("what_a_refusal_costs");
+    var al = arena_allocator_growable(4096);
+    var c0 = _w_config(al, 10000, "", 0);
+    wasm_exec(sandbox_create(c0), "/nowhere.wasm");
+    reset_via(al);
+    var used = alloc_used();
+    for (var i = 0; i < 10; i += 1) {
+        var c = _w_config(al, 10000, "", 0);
+        var box = sandbox_create(c);
+        wasm_exec(box, "");
+        wasm_exec(box, "/nowhere.wasm");
+        wasm_exec(box, _self);
+        reset_via(al);
+    }
+    assert_eq(alloc_used() - used, 0, "a run that is refused, or no module, leaves nothing either");
+    return 0;
+}
+
+# Eight runs on each of four threads, each with its own words.
+fn _w_worker(seed) {
+    var al = arena_allocator_growable(4096);
+    var good = 0;
+    var n = 40000 + seed * 1000;
+    var p = alloc(n);
+    memset(p, 65 + seed, n);
+    for (var i = 0; i < 8; i += 1) {
+        var box = sandbox_create(_w_config(al, 60000, p, n));
+        var r = wasm_exec(box, load64(&_w_echo));
+        if (ExecResult_exit_code(r) == 0 && exec_result_stdout_len(r) == n) {
+            if (memeq(ExecResult_stdout(r), p, n) == 1) { good = good + 1; }
+        } else { _w_tell(r); }
+        reset_via(al);
+    }
+    store64(&_w_good + seed * 8, good);
+    return 0;
+}
+var _w_echo = 0;
+var _w_good: i64[4];
+
+fn test_runs_side_by_side() {
+    test_group("runs_side_by_side");
+    _w_echo = _w_module("echo");
+    var ts: i64[4];
+    for (var i = 0; i < 4; i += 1) { ts[i] = thread_create(&_w_worker, i); }
+    for (var i = 0; i < 4; i += 1) { thread_join(ts[i]); }
+    for (var i = 0; i < 4; i += 1) { assert_eq(_w_good[i], 8, "a thread's runs are its own"); }
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# What the profile keeps of the other targets' path: a policy's filter and rules on wasmtime.
+fn test_a_policy_still_holds_wasmtime() {
+    test_group("a_policy_still_holds_wasmtime");
+    if (spawn_seccomp_available() == 0) {
+        assert_skip("this host loads no seccomp filter");
+        return 0;
+    }
+    var c = _w_config(0, 10000, "hello", 5);
+    config_policy(c, policy_basic());
+    var r = wasm_exec(sandbox_create(c), _w_module("echo"));
+    assert_eq(ExecResult_exit_code(r), 0, "under a filter the named one runs too");
+    assert_eq(exec_result_stdout_len(r), 5, "and is heard");
+    if (security_landlock_abi_version() < 1) {
+        assert_skip("this host has no landlock");
+        return 0;
+    }
+    var p = policy_minimal();
+    policy_landlock_add(p, "/usr/share", FS_READ_ONLY);
+    config_policy(c, p);
+    r = wasm_exec(sandbox_create(c), _w_module("echo"));
+    assert_eq(ExecResult_exit_code(r), 0, "and under landlock");
+    config_stdin(c, _w_module("args"), 1);
+    r = wasm_exec(sandbox_create(c), _w_module("args"));
+    assert_eq(_w_count(ExecResult_stdout(r), "[--dir][/usr/share]"), 1, "...which is the module's whole grant");
+    return 0;
+}
+#endif
+
+#ifdef CYRIUS_TARGET_WIN
+fn _w_told(r, what) {
+    assert_eq(exec_result_is_diagnostic(r), 1, what);
+    assert_eq(cstr_contains(ExecResult_stderr(r), "Windows"), 1, "...and is told why");
+    return 0;
+}
+
+fn test_windows_refuses_what_it_cannot_hold() {
+    test_group("windows_refuses_what_it_cannot_hold");
+    var module = _w_module("echo");
+    var c = config_backend(config_new(), KavachBackend.WASM);
+    _w_told(wasm_exec(sandbox_create(c), module), "the default policy asks for seccomp, and is refused");
+    var p = policy_minimal();
+    policy_landlock_add(p, "C:\\", FS_READ_WRITE);
+    config_policy(c, p);
+    _w_told(wasm_exec(sandbox_create(c), module), "so is one with a landlock rule");
+    p = policy_minimal();
+    policy_landlock_deny_all(p);
+    config_policy(c, p);
+    _w_told(wasm_exec(sandbox_create(c), module), "...with none but a denial of everything");
+    p = policy_minimal();
+    SandboxPolicy_set_landlock_signal(p, 1);
+    config_policy(c, p);
+    _w_told(wasm_exec(sandbox_create(c), module), "...with a scope");
+    p = policy_minimal();
+    policy_network_allow_tcp(p, 443, KAVACH_TCP_CONNECT);
+    config_policy(c, p);
+    _w_told(wasm_exec(sandbox_create(c), module), "...or with a port");
+    config_policy(c, policy_minimal());
+    config_stdin_inherit(c, 1);
+    _w_told(wasm_exec(sandbox_create(c), module), "a module is not given kavach's own stdin");
+    config_stdin_inherit(c, 0);
+    assert_eq(ExecResult_exit_code(wasm_exec(sandbox_create(c), module)), 0, "and with none of that it runs");
+    return 0;
+}
+
+# The run ends its whole tree, though the program that was started has ended well.
+fn test_windows_ends_what_it_started() {
+    test_group("windows_ends_what_it_started");
+    xunlink("kavach-t-late");
+    var r = _w_run("leave", 20000, "", 0);
+    assert_eq(ExecResult_exit_code(r), 0, "it started another and left");
+    assert_eq(ExecResult_timed_out(r), 0, "which does not hold its caller, though it has the pipes");
+    kv_sleep_ms(3000);
+    assert_neq(sys_access("kavach-t-late", 0), 0, "and which did not live to do its work");
+    # The control: by itself it does.
+    var t, child = spawn(_self, "late", "kavach-t-late");
+    assert_eq(t, Ok, "(started alone,");
+    kv_sleep_ms(3000);
+    assert_eq(sys_access("kavach-t-late", 0), 0, "it does it)");
+    xunlink("kavach-t-late");
+    return 0;
+}
+#endif
+
+fn main() {
+    alloc_init();
+    args_init();
+    if (argc() > 1) {
+        if (streq(argv(1), "run") == 1) { return stand_in(); }
+        #ifdef CYRIUS_TARGET_WIN
+        if (streq(argv(1), "late") == 1) {
+            kv_sleep_ms(1000);
+            file_write_all(argv(2), "late", 4);
+            return 0;
+        }
+        # The control of `test_it_inherits_nothing`: says "held" when it can read the handle whose
+        # number it is given.
+        if (streq(argv(1), "holds") == 1) {
+            var fd = 0;
+            for (var i = 0; load8(argv(2) + i) != 0; i += 1) { fd = fd * 10 + load8(argv(2) + i) - 48; }
+            var b[8];
+            if (sys_read(fd, &b, 6) == 6) { _w_out(1, "held"); }
+            return 0;
+        }
+        #endif
+    }
+    _run_id = rand_hex_id();
+    _self = _w_self();
+    assert(_self != 0, "this program knows its own path");
+    assert_eq(wasm_binary_set(_self), 0, "and names itself as the wasmtime");
+    var first = _w_run("deaf", 60000, "", 0);
+    if (ExecResult_exit_code(first) == 127) {
+        # An emulated build, on a host that does not start its architecture's programs.
+        assert_skip("this host cannot start this program from itself");
+        _w_clean();
+        return assert_summary();
+    }
+    test_a_module_is_run_and_heard();
+    test_large_streams_do_not_deadlock();
+    test_one_that_says_too_much();
+    test_the_deadline_ends_it();
+    test_its_arguments_arrive();
+    test_it_inherits_nothing();
+    test_a_wasmtime_is_named();
+    test_a_name_in_other_letters();
+    test_what_was_checked_is_what_runs();
+    test_a_run_gives_back_its_memory();
+    test_what_a_refusal_costs();
+    #ifdef CYRIUS_TARGET_LINUX
+    test_a_policy_still_holds_wasmtime();
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    test_windows_refuses_what_it_cannot_hold();
+    test_windows_ends_what_it_started();
+    #endif
+    test_runs_side_by_side();
+    _w_clean();
+    return assert_summary();
+}
+
+var exit_code = main();
+# An exit status is one byte: 256 failures would read as none.
+if (exit_code > 255) { exit_code = 255; }
+sys_exit_group(exit_code);

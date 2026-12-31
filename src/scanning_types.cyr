@@ -49,7 +49,12 @@ var SCAN_FINDING_SIZE = 48;
 # Finding IDs: 64-bit random from /dev/urandom (UUID-v4-equivalent).
 # Swapped from a monotonic counter in v3.0 — see ADR-004 §8.
 fn finding_new(scanner, severity, category, message, evidence) {
-    var f = alloc(SCAN_FINDING_SIZE);
+    return finding_new_a(0, scanner, severity, category, message, evidence);
+}
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn finding_new_a(a, scanner, severity, category, message, evidence) {
+    var f = kv_alloc_a(a, SCAN_FINDING_SIZE);
     ScanFinding_set_id(f, rand_u64());
     ScanFinding_set_scanner(f, scanner);
     ScanFinding_set_severity(f, severity);
@@ -64,21 +69,28 @@ struct ScanResult {
     verdict;
     findings;
     worst_severity;
+    allocator;
 }
 
-var SCAN_RESULT_SIZE = 24;
+# 32 (3.14.11): the allocator the result came from, or 0. A scanner takes from it what it
+# takes for a scan: its lowered copy of the text, its hit table, its findings.
+var SCAN_RESULT_SIZE = 32;
 
-fn scan_result_new() {
-    var r = alloc(SCAN_RESULT_SIZE);
+fn scan_result_new() { return scan_result_new_a(0); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn scan_result_new_a(a) {
+    var r = kv_alloc_a(a, SCAN_RESULT_SIZE);
     ScanResult_set_verdict(r, ScanVerdict.PASS);
-    ScanResult_set_findings(r, vec_new());
+    ScanResult_set_findings(r, kv_vec_new_a(a));
     ScanResult_set_worst_severity(r, Severity.INFO);
+    ScanResult_set_allocator(r, a);
     return r;
 }
 
 fn scan_result_push(r, finding) {
     var v = ScanResult_findings(r);
-    vec_push(v, finding);
+    kv_vec_push_a(ScanResult_allocator(r), v, finding);
     var sev = ScanFinding_severity(finding);
     if (sev > ScanResult_worst_severity(r)) {
         ScanResult_set_worst_severity(r, sev);

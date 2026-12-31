@@ -2,7 +2,7 @@
 # Matches Rust's NoopBackend: returns a clean ExecResult with exit_code=0.
 
 fn noop_exec(sandbox, command) {
-    var r = exec_result_new();
+    var r = exec_result_new_a(_sandbox_allocator(sandbox));
     ExecResult_set_exit_code(r, 0);
     ExecResult_set_stdout(r, "");
     ExecResult_set_stderr(r, "");

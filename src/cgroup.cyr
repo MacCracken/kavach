@@ -67,7 +67,9 @@ fn _cgroup_has_controller(list, name) {
 # root's cgroup.subtree_control (so child cgroups can use them).
 fn cgroup_supported() {
     if (sys_access(CGROUP_ROOT, 2) < 0) { return 0; }
-    var buf = alloc(512);
+    # On the stack since 3.14.11: it was 512 bytes of the heap for each run with a limit.
+    var room[512];
+    var buf = &room;
     var n = file_read_all("/sys/fs/cgroup/cgroup.subtree_control", buf, 511);
     if (n <= 0) { return 0; }
     store8(buf + n, 0);
@@ -77,14 +79,14 @@ fn cgroup_supported() {
     return 1;
 }
 
-# Build the cgroup path for a sandbox id (a random u64). Returns a freshly
-# allocated cstr the caller owns.
-fn _cgroup_path(scope_id) {
+# Build the cgroup path for a sandbox id (a random u64). Returns a cstr from allocator
+# `a` (`kv_alloc_a`).
+fn _cgroup_path(a, scope_id) {
     var prefix = "/sys/fs/cgroup/kavach-";
     var prefix_len = strlen(prefix);
     var id_buf[24];
     var id_len = fmt_int_buf(scope_id, &id_buf);
-    var out = alloc(prefix_len + id_len + 1);
+    var out = kv_alloc_a(a, prefix_len + id_len + 1);
     memcpy(out, prefix, prefix_len);
     memcpy(out + prefix_len, &id_buf, id_len);
     store8(out + prefix_len + id_len, 0);
@@ -92,10 +94,13 @@ fn _cgroup_path(scope_id) {
 }
 
 # Build a child file path under a cgroup directory. Caller owns return.
-fn _cgroup_file(cgroup_path, name) {
+fn _cgroup_file(cgroup_path, name) { return _cgroup_file_a(0, cgroup_path, name); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn _cgroup_file_a(a, cgroup_path, name) {
     var clen = strlen(cgroup_path);
     var nlen = strlen(name);
-    var out = alloc(clen + 1 + nlen + 1);
+    var out = kv_alloc_a(a, clen + 1 + nlen + 1);
     memcpy(out, cgroup_path, clen);
     store8(out + clen, 47);
     memcpy(out + clen + 1, name, nlen);
@@ -105,8 +110,8 @@ fn _cgroup_file(cgroup_path, name) {
 
 # Write a numeric value to a cgroup controller file (e.g. memory.max).
 # Returns 0 on success, -1 on failure (gracefully ignored by caller).
-fn _cgroup_write_int(cgroup_path, name, value) {
-    var fpath = _cgroup_file(cgroup_path, name);
+fn _cgroup_write_int(a, cgroup_path, name, value) {
+    var fpath = _cgroup_file_a(a, cgroup_path, name);
     var buf[32];
     var len = fmt_int_buf(value, &buf);
     var r = file_write_all(fpath, &buf, len);
@@ -116,8 +121,8 @@ fn _cgroup_write_int(cgroup_path, name, value) {
 
 # Write a literal string to a cgroup controller file. Used for cpu.max
 # which takes "<quota_us> <period_us>" rather than a bare integer.
-fn _cgroup_write_str(cgroup_path, name, value) {
-    var fpath = _cgroup_file(cgroup_path, name);
+fn _cgroup_write_str(a, cgroup_path, name, value) {
+    var fpath = _cgroup_file_a(a, cgroup_path, name);
     var r = file_write_all(fpath, value, strlen(value));
     if (r < 0) { return 0 - 1; }
     return 0;
@@ -126,15 +131,15 @@ fn _cgroup_write_str(cgroup_path, name, value) {
 # Build the cpu.max content for a tenths value (10 = 1.0 cores, 25 = 2.5 cores).
 # cgroup v2 cpu.max takes "<quota_us> <period_us>"; we use a 100ms period and
 # scale the quota accordingly: 1.0 cores = "100000 100000", 2.5 = "250000 100000".
-# Returns a freshly-allocated cstr.
-fn _cpu_max_string(tenths) {
+# Returns a cstr from allocator `a` (`kv_alloc_a`).
+fn _cpu_max_string(a, tenths) {
     var period_us = 100000;
     var quota_us = (period_us * tenths) / 10;
     var qbuf[24];
     var qlen = fmt_int_buf(quota_us, &qbuf);
     var pbuf[24];
     var plen = fmt_int_buf(period_us, &pbuf);
-    var out = alloc(qlen + 1 + plen + 1);
+    var out = kv_alloc_a(a, qlen + 1 + plen + 1);
     memcpy(out, &qbuf, qlen);
     store8(out + qlen, 32);
     memcpy(out + qlen + 1, &pbuf, plen);
@@ -148,27 +153,30 @@ fn _cpu_max_string(tenths) {
 #
 # Honors: memory_limit_mb (memory.max in bytes), cpu_limit_tenths
 # (cpu.max as "<quota> <period>"), max_pids (pids.max).
-fn cgroup_setup(policy) {
+fn cgroup_setup(policy) { return cgroup_setup_a(0, policy); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn cgroup_setup_a(a, policy) {
     if (cgroup_supported() == 0) { return 0; }
     var scope = rand_u64();
     if (scope < 0) { scope = 0 - scope; }
-    var path = _cgroup_path(scope);
+    var path = _cgroup_path(a, scope);
     # sys_mkdir mode is ignored by cgroupfs (it owns the dir mode), but
     # passing 0700 keeps the intent visible.
     if (kv_mkdir(path, 448) < 0) { return 0; }
 
     var mem_mb = SandboxPolicy_memory_limit_mb(policy);
     if (mem_mb > 0) {
-        _cgroup_write_int(path, "memory.max", mem_mb * 1048576);
+        _cgroup_write_int(a, path, "memory.max", mem_mb * 1048576);
     }
     var cpu_t = SandboxPolicy_cpu_limit_tenths(policy);
     if (cpu_t > 0) {
-        var cpu_max = _cpu_max_string(cpu_t);
-        _cgroup_write_str(path, "cpu.max", cpu_max);
+        var cpu_max = _cpu_max_string(a, cpu_t);
+        _cgroup_write_str(a, path, "cpu.max", cpu_max);
     }
     var pids = SandboxPolicy_max_pids(policy);
     if (pids > 0) {
-        _cgroup_write_int(path, "pids.max", pids);
+        _cgroup_write_int(a, path, "pids.max", pids);
     }
     return path;
 }
@@ -202,13 +210,13 @@ fn cgroup_policy_has_limits(policy) {
 # are under shell control. This preserves the no-shell-interpretation
 # guarantee that direct execve would give, while still letting us write
 # the shell's own PID into cgroup.procs before it execs the user command.
-fn _cgroup_sh_body(cgroup_path) {
+fn _cgroup_sh_body(a, cgroup_path) {
     var head = "echo $$ > ";
     var tail = "/cgroup.procs; exec \"$@\"";
     var hl = strlen(head);
     var cp = strlen(cgroup_path);
     var tl = strlen(tail);
-    var out = alloc(hl + cp + tl + 1);
+    var out = kv_alloc_a(a, hl + cp + tl + 1);
     var pos = 0;
     memcpy(out + pos, head, hl); pos = pos + hl;
     memcpy(out + pos, cgroup_path, cp); pos = pos + cp;
@@ -236,15 +244,18 @@ fn _cgroup_sh_body(cgroup_path) {
 #
 # The returned vec is freshly allocated; the user_argv vec is not consumed
 # (callers can free / reuse it).
-fn cgroup_wrap_argv(cgroup_path, user_argv) {
-    var out = vec_new();
-    vec_push(out, "/bin/sh");
-    vec_push(out, "-c");
-    vec_push(out, _cgroup_sh_body(cgroup_path));
-    vec_push(out, "--");
+fn cgroup_wrap_argv(cgroup_path, user_argv) { return cgroup_wrap_argv_a(0, cgroup_path, user_argv); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn cgroup_wrap_argv_a(a, cgroup_path, user_argv) {
+    var out = kv_vec_new_a(a);
+    kv_vec_push_a(a, out, "/bin/sh");
+    kv_vec_push_a(a, out, "-c");
+    kv_vec_push_a(a, out, _cgroup_sh_body(a, cgroup_path));
+    kv_vec_push_a(a, out, "--");
     var i = 0;
     while (i < vec_len(user_argv)) {
-        vec_push(out, vec_get(user_argv, i));
+        kv_vec_push_a(a, out, vec_get(user_argv, i));
         i = i + 1;
     }
     return out;

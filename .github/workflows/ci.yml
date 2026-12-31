@@ -220,6 +220,12 @@ jobs:
           done
           exit $rc
 
+      - name: Tests (the wasm profile)
+        # 3.14.11: `[lib.wasm]` by itself, with the test program standing in for wasmtime, so
+        # nothing is skipped on a runner that has none. The same suite is built for Windows and
+        # aarch64 below.
+        run: cyrius test tests/wasm_profile.tcyr
+
       - name: Tests as root (real containers)
         # 3.14.5. The step above runs rootless, where a payload's capabilities are
         # held in a user namespace that owns nothing on the host. Run as root they
@@ -294,15 +300,19 @@ jobs:
       - name: Resolve dependencies
         run: cyrius deps
 
-      - name: Cross-build (aarch64, agnos)
+      - name: Cross-build (aarch64, agnos, Windows)
         # kavach's own x86-64-only syscall numbers are declared under
         # `#ifdef CYRIUS_ARCH_X86`, so an aarch64 use of one fails right here.
+        # 3.14.11: `[lib.wasm]` for Windows, by its test suite.
         run: |
           mkdir -p build
           cyrius build --aarch64 src/main.cyr build/kavach-aarch64
           file build/kavach-aarch64 | grep -q "ARM aarch64" || { echo "not an aarch64 ELF"; exit 1; }
           cyrius build --agnos src/main.cyr build/kavach-agnos
           cyrius build --aarch64 tests/kavach.tcyr build/kavach-test-aarch64
+          cyrius build --aarch64 tests/wasm_profile.tcyr build/kavach-wasm-test-aarch64
+          cyrius build --win tests/wasm_profile.tcyr build/kavach-wasm-test.exe
+          file build/kavach-wasm-test.exe | grep -q "PE32+ executable" || { echo "not a Windows executable"; exit 1; }
 
       - name: Smoke test (aarch64, qemu)
         run: |
@@ -360,11 +370,20 @@ jobs:
           fi
           exit $rc
 
-      - name: Upload the aarch64 test binary
+      - name: Upload the aarch64 test binaries
         uses: actions/upload-artifact@v7
         with:
           name: kavach-test-aarch64
-          path: build/kavach-test-aarch64
+          path: |
+            build/kavach-test-aarch64
+            build/kavach-wasm-test-aarch64
+          retention-days: 7
+
+      - name: Upload the Windows test binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: kavach-wasm-test-windows
+          path: build/kavach-wasm-test.exe
           retention-days: 7
 
   aarch64-native:
@@ -398,6 +417,13 @@ jobs:
           done
           exit $rc
 
+      - name: Tests (aarch64, native, the wasm profile)
+        # Under qemu this suite cannot start its own program as wasmtime and skips itself, so
+        # this is where it runs on aarch64.
+        run: |
+          chmod +x build/kavach-wasm-test-aarch64
+          build/kavach-wasm-test-aarch64
+
       - name: Tests as root (aarch64, native)
         # 3.14.6. The step above runs rootless, where a rootfs needs a user namespace,
         # and a host restricting those would skip the group, so `pivot_root` and the
@@ -413,6 +439,32 @@ jobs:
           { grep '^  SKIP:' /tmp/kavach_root.txt || true; } | head -5 | while IFS= read -r skip; do
             echo "::warning title=tests as root (aarch64 / native)::${skip#  SKIP: }"
           done
+          exit $rc
+
+  windows-native:
+    # `[lib.wasm]` on real Windows (3.14.11), with the test program standing in for wasmtime.
+    # Before this job it had run under wine alone. Informational until it has been seen to
+    # pass, as `aarch64-native` was at 3.12.8: a red one does not fail the workflow, which
+    # gates a release. Make it blocking then, by deleting `continue-on-error`.
+    name: Windows (native, the wasm profile)
+    needs: aarch64
+    runs-on: windows-2025
+    continue-on-error: true
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kavach-wasm-test-windows
+
+      - name: Tests (Windows, the wasm profile)
+        shell: bash
+        run: |
+          rc=0
+          ./kavach-wasm-test.exe > tests.txt 2>&1 || rc=$?
+          cat tests.txt
+          sum=$(grep -E '^[0-9]+ passed' tests.txt | tail -1)
+          echo "::notice title=tests (Windows, the wasm profile)::${sum:-no summary line}"
+          [ -n "$sum" ] || rc=1
           exit $rc
 
   security:

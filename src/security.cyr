@@ -83,10 +83,10 @@ fn _landlock_rights_v1(): i64 {
 # REFER (v2) or TRUNCATE (v3) unconditionally would turn a working sandbox into
 # a hard error on any kernel older than 6.2.
 fn security_landlock_abi_version(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var v = syscall(SYS_LANDLOCK_CREATE_RULESET, 0, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (v < 0) { return 0; }
     return v;
@@ -168,8 +168,11 @@ enum FsAccess {
 
 # Filesystem rule: { path_ptr, access }
 # path_ptr is a null-terminated C string pointer
-fn security_fs_rule_new(path, access): i64 {
-    var r = alloc(16);
+fn security_fs_rule_new(path, access): i64 { return security_fs_rule_new_a(0, path, access); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn security_fs_rule_new_a(a, path, access): i64 {
+    var r = kv_alloc_a(a, 16);
     store64(r, path);
     store64(r + 8, access);
     return r;
@@ -201,7 +204,7 @@ fn security_apply_landlock(rules, count): i64 {
 fn security_apply_landlock_scoped(rules, count, scopes): i64 {
     if (count <= 0 && scopes == 0) { return Ok(0); }
 
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     # AGNOS has no Landlock (a Linux LSM/MAC primitive). FS confinement on AGNOS
     # is the capability layer's responsibility, so report a structured "unsupported
     # on this platform" the system process can surface + branch on — the same way
@@ -212,7 +215,7 @@ fn security_apply_landlock_scoped(rules, count, scopes): i64 {
     # at which point this branch calls that instead of returning unsupported.
     return kavach_err_not_supported("LANDLOCK");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
 
     # 3.11.1 — every right the running kernel knows, not the three that happened
     # to be declared. Unhandled rights are PERMITTED by Landlock, so the mask is
@@ -270,10 +273,10 @@ fn security_apply_landlock_scoped(rules, count, scopes): i64 {
 
 # Add the first `count` rules of `rules` to `ruleset_fd`, at `abi`. Ok(0) or Err.
 fn _landlock_add_rules(ruleset_fd, rules, count, abi): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return kavach_err_not_supported("LANDLOCK");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     # 3.11.3: bound the walk by the list as well as the count. A caller asking
     # for a ruleset with **no** path-beneath rules — total filesystem denial,
     # which `policy_landlock_deny_all` expresses as a non-zero count over an
@@ -375,10 +378,10 @@ fn _landlock_add_rules(ruleset_fd, rules, count, abi): i64 {
 # are refused by `security_net_seccomp_filter` instead, which the confinement
 # sequence loads beside this ruleset wherever it hands it `net_deny`.
 fn security_apply_landlock_domain(rules, count, scopes, net_deny, tcp_bind, tcp_connect): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return kavach_err_not_supported("LANDLOCK");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var abi = security_landlock_abi_version();
     if (abi == 0) { return Ok(0); }
     var handled_fs = 0;
@@ -449,10 +452,10 @@ fn security_apply_landlock_domain(rules, count, scopes, net_deny, tcp_bind, tcp_
 
 # One path-beneath rule granting `access` under `path`. Ok(0) or Err.
 fn _landlock_add_path(ruleset_fd, path, access): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return kavach_err_not_supported("LANDLOCK");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     # O_PATH = 0x200000, O_CLOEXEC = 0x80000, the same on x86-64 and aarch64.
     var fd = sys_open(path, 0x280000, 0);
     if (fd < 0) { return kavach_err_syscall_failed(0 - fd, "landlock open path failed"); }
@@ -469,10 +472,10 @@ fn _landlock_add_path(ruleset_fd, path, access): i64 {
 # A NET_PORT rule granting `access` for each port in `ports` (a vec, or 0).
 # Two rules for one port, bind and connect, merge into one in the kernel.
 fn _landlock_add_ports(ruleset_fd, ports, access): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return kavach_err_not_supported("LANDLOCK");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (ports == 0) { return Ok(0); }
     var i = 0;
     while (i < vec_len(ports)) {
@@ -609,7 +612,7 @@ fn security_load_seccomp(filter, filter_len): i64 {
         return kavach_err_invalid_argument("seccomp filter too large");
     }
 
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     # AGNOS has no seccomp-BPF (a Linux syscall-filtering facility). Syscall-surface
     # restriction on AGNOS is the capability layer's job, so report a structured
     # "unsupported on this platform" (same pattern as Landlock above) rather than a
@@ -618,7 +621,7 @@ fn security_load_seccomp(filter, filter_len): i64 {
     # syscall-surface filtering, at which point this branch calls that instead.
     return kavach_err_not_supported("SECCOMP");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
 
     # Set no_new_privs
     var ret = syscall(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -1059,6 +1062,12 @@ fn _seccomp_write_prologue(filter, kill_idx): i64 {
 # answers ENOSYS by falling back to clone, which the filter can test. Payloads
 # that fork, spawn threads or run posix_spawn keep working.
 fn security_create_exec_seccomp_filter(): i64 {
+    var t, v = security_create_exec_seccomp_filter_a(0);
+    return (t, v);
+}
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn security_create_exec_seccomp_filter_a(a): i64 {
     var deny = _seccomp_deny_list();
     var n = vec_len(deny);
     var p = _seccomp_prologue_len();
@@ -1066,7 +1075,7 @@ fn security_create_exec_seccomp_filter(): i64 {
     var errno_idx = p + n + 5;
     var kill_idx = p + n + 6;
     var filter_size = (kill_idx + 1) * 8;
-    var filter = alloc(filter_size);
+    var filter = kv_alloc_a(a, filter_size);
 
     _seccomp_write_prologue(filter, kill_idx);
     # From index p+i, the jump to kill_idx skips kill_idx - (p+i) - 1 = n + 5 - i.
@@ -1091,7 +1100,7 @@ fn security_create_exec_seccomp_filter(): i64 {
     security_bpf_write_insn(filter, errno_idx * 8, BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | ENOSYS);
     security_bpf_write_insn(filter, kill_idx * 8, BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
 
-    var info = alloc(16);
+    var info = kv_alloc_a(a, 16);
     store64(info, filter);
     store64(info + 8, filter_size);
     return Ok(info);
@@ -1280,7 +1289,7 @@ enum NsFlag {
 # flags: bitwise OR of NS_NETWORK, NS_MOUNT, NS_PID, NS_USER
 # Returns Result.
 fn security_create_namespace(flags): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     # AGNOS has no Linux namespaces / unshare(2). Process isolation on AGNOS is the
     # capability layer's job, so report a structured "unsupported on this platform"
     # (same pattern as Landlock/seccomp) rather than a silent Ok(0) that would falsely
@@ -1293,7 +1302,7 @@ fn security_create_namespace(flags): i64 {
     # kcmp(2) through 3.12.7, and the native 97 is not a number kavach may write
     # (ADR-007). The stdlib names SYS_UNSHARE in both Linux peers (ESYSXLAT
     # 272→97), so aarch64 gets namespaces.
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var sflags = 0;
     if ((flags & NS_NETWORK) != 0) { sflags = sflags | CLONE_NEWNET; }
     if ((flags & NS_MOUNT) != 0) { sflags = sflags | CLONE_NEWNS; }

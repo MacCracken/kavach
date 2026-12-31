@@ -1997,7 +1997,12 @@ fn test_config_stdin() {
     config_capabilities(cfg, 1);
     assert_eq(SandboxConfig_wasm_max_memories(cfg), 3, "wasm_max_memories reads past its append");
     assert_eq(SandboxConfig_capabilities(cfg), 1, "and capabilities reads its own value");
-    assert_eq(SANDBOX_CONFIG_SIZE, 176, "and the struct is 176 bytes");
+    # `allocator` took it to 184 in 3.14.11, from the 176 asserted here until then.
+    assert_eq(SandboxConfig_allocator(cfg), 0, "allocator defaults to 0: the heap");
+    config_allocator(cfg, 77);
+    assert_eq(SandboxConfig_capabilities(cfg), 1, "capabilities reads past its append");
+    assert_eq(SandboxConfig_allocator(cfg), 77, "and allocator reads its own value");
+    assert_eq(SANDBOX_CONFIG_SIZE, 184, "and the struct is 184 bytes");
     return 0;
 }
 
@@ -2276,6 +2281,11 @@ fn test_wasm_exec_without_wasmtime() {
         assert_eq(ExecResult_exit_code(r), 1, "clean failure");
         assert(cstr_contains(ExecResult_stderr(r), "wasmtime") == 1, "mentions wasmtime");
     }
+    # 3.14.11: what the error says is what is done. It named PATH, which nothing looks at.
+    var why = _wasm_missing();
+    assert_eq(cstr_contains(why, "PATH"), 0, "it does not name PATH");
+    assert_eq(cstr_contains(why, "/usr/local/bin, /usr/bin or $HOME/.cargo/bin"), 1, "but where kavach looks");
+    assert_eq(cstr_contains(why, "wasm_binary_set"), 1, "and how to name another");
     return 0;
 }
 
@@ -11822,6 +11832,185 @@ fn test_wasm_stdin_does_not_deadlock() {
     return 0;
 }
 
+# 3.14.11: a program names its wasmtime. tests/wasm_profile.tcyr holds the call to all it
+# promises, with a stand-in for wasmtime and no gates; this is the real one, where there is
+# one, and the whole of `sandbox_exec` on a stand-in that needs none.
+#
+# The stand-in is a script: it says its stdin back, and fails when it was not given the
+# options kavach gives.
+fn _t_wasm_stand_in() {
+    var path = _t_unique_tmp_path("/tmp/kavach-t-wasmtime-");
+    var text = "#!/bin/sh\n[ \"$1\" = run ] || exit 9\ncat\nprintf 'said %s' \"$#\" >&2\n";
+    file_write_all(path, text, strlen(text));
+    sys_chmod(path, 493);
+    return path;
+}
+
+fn test_a_program_names_its_wasmtime() {
+    test_group("a_program_names_its_wasmtime");
+    kavach_init();
+    var module = _t_unique_tmp_path("/tmp/kavach-t-named-");
+    _write_nop_wasm(module);
+    var found = _wasm_binary_path();
+    var stand_in = _t_wasm_stand_in();
+    assert_eq(wasm_binary_set(stand_in), 0, "a program is named");
+    assert_eq(backend_is_available(KavachBackend.WASM), 1, "the backend is there, wasmtime installed or not");
+    var cfg = config_new();
+    config_backend(cfg, KavachBackend.WASM);
+    config_policy(cfg, policy_minimal());
+    config_stdin(cfg, "words", 5);
+    var sb = sandbox_create(cfg);
+    sandbox_transition(sb, SandboxState.RUNNING);
+    var r = sandbox_exec(sb, module);
+    assert(r != 0, "sandbox_exec passes its output");
+    assert_eq(streq(ExecResult_stdout(r), "words"), 1, "which is the named one's");
+
+    var missing = _t_unique_tmp_path("/tmp/kavach-t-missing-");
+    assert_eq(wasm_binary_set(missing), 0 - 1, "one that is not there is refused");
+    assert_eq(backend_is_available(KavachBackend.WASM), 0, "and wasmtime of the system does not stand in for it");
+    assert_eq(sandbox_create(cfg), 0, "so no sandbox can be made");
+    assert_eq(wasm_binary_set(0), 0, "until the name is taken back");
+    assert(_wasm_binary_path() == found, "when kavach finds what it found before");
+
+    if (found != 0) {
+        assert_eq(wasm_binary_set(found), 0, "the real one can be named too");
+        config_stdin(cfg, 0, 0);
+        config_fuel(cfg, 100000000);
+        r = wasm_exec(sandbox_create(cfg), module);
+        assert_eq(ExecResult_exit_code(r), 0, "and runs a module");
+        assert_eq(ExecResult_stderr_len(r), 0, "with nothing to complain of");
+        if (spawn_seccomp_available() == 1) {
+            config_policy(cfg, policy_strict());
+            r = wasm_exec(sandbox_create(cfg), module);
+            assert_eq(ExecResult_exit_code(r), 0, "under the strict policy too");
+        }
+        wasm_binary_set(0);
+    }
+    sys_unlink(stand_in);
+    sys_unlink(module);
+    return 0;
+}
+
+# 3.14.11: a config may name the allocator its runs take from (`config_allocator`). What a run
+# left on the heap through 3.14.10, by kiran's measure: 1,424 bytes for `wasm_exec` and 2,672
+# for `sandbox_exec`, of a module that does nothing.
+fn _t_scoped_exec(al, backend, policy, command, stdin) {
+    var c = config_new_a(al);
+    config_backend(c, backend);
+    config_policy(c, policy);
+    config_timeout_ms(c, 20000);
+    config_stdin(c, stdin, strlen(stdin));
+    var sb = sandbox_create(c);
+    sandbox_transition(sb, SandboxState.RUNNING);
+    sandbox_exec(sb, command);
+    return sb;
+}
+
+# `n` execs, `al` reset after each: what they left on the heap.
+fn _t_stays(al, backend, kind, command, stdin, n) {
+    var used = 0;
+    var i = 0 - 1;                                           # the first brings `al` to its size
+    while (i < n) {
+        if (i == 0) { used = alloc_used(); }
+        var p = policy_minimal_a(al);
+        if (kind == 1) { p = policy_basic_a(al); }
+        if (kind == 2) {
+            p = policy_strict_a(al);
+            policy_landlock_add(p, "/usr", FS_READ_ONLY);
+            policy_landlock_add(p, "/lib", FS_READ_ONLY);
+            policy_landlock_add(p, "/lib64", FS_READ_ONLY);
+            policy_landlock_add(p, "/tmp", FS_READ_ONLY);
+            policy_network_allow_tcp(p, 443, KAVACH_TCP_CONNECT);
+        }
+        _t_scoped_exec(al, backend, p, command, stdin);
+        if (al != 0) { reset_via(al); }
+        i = i + 1;
+    }
+    return alloc_used() - used;
+}
+
+# An Allocator whose blocks are full of 0xAA, as those of an arena that was reset are full of the
+# run before: `alloc`'s are zero, which nothing on a run's path may count on.
+var _t_aa_arena = 0;
+fn _t_aa_alloc(state, size): i64 {
+    var p = arena_alloc(_t_aa_arena, size);
+    if (p != 0) { memset(p, 0xAA, size); }
+    return p;
+}
+fn _t_aa_free(state, p): i64 { return 0; }
+fn _t_aa_reset(state): i64 { return arena_reset(_t_aa_arena); }
+
+fn test_execs_give_back_their_memory() {
+    test_group("execs_give_back_their_memory");
+    kavach_init();
+    var stand_in = _t_wasm_stand_in();
+    assert_eq(wasm_binary_set(stand_in), 0, "a stand-in is the wasmtime");
+    var module = _t_unique_tmp_path("/tmp/kavach-t-named-");
+    _write_nop_wasm(module);
+    var al = arena_allocator_growable(4096);
+    var W = KavachBackend.WASM;
+    var P = KavachBackend.PROCESS;
+
+    assert_eq(_t_stays(al, W, 0, module, "clean", 1000), 0, "1,000 modules leave nothing");
+    assert_eq(_t_stays(al, P, 0, "/bin/echo clean", "", 100), 0, "nor do 100 commands");
+    if (spawn_seccomp_available() == 1) {
+        assert_eq(_t_stays(al, W, 1, module, "clean", 50), 0, "nor with a filter,");
+        assert_eq(_t_stays(al, W, 2, module, "clean", 50), 0, "a landlock ruleset and a port,");
+        assert_eq(_t_stays(al, P, 1, "/bin/echo clean", "", 50), 0, "on either backend");
+        assert_eq(_t_stays(al, P, 2, "/bin/echo clean", "", 50), 0, "");
+    }
+    # What the gate finds is the exec's too, and what it takes out of the output.
+    var warn = "bind mount of /srv, 192.168.7.9, md5(x) and 4111111111111111 for bob";
+    assert_eq(_t_stays(al, W, 0, module, warn, 50), 0, "nor when the gate has findings,");
+    assert_eq(_t_stays(al, P, 0, "/bin/echo AKIAIOSFODNN7EXAMPLE", "", 50), 0, "or holds the output back,");
+    assert_eq(_t_stays(al, P, 0, "/bin/cat /etc/shadow", "", 50), 0, "or the guard refuses the command");
+    assert_eq(_t_stays(al, KavachBackend.NOOP, 0, "nothing", "", 50), 0, "or nothing runs");
+
+    var log = _t_unique_tmp_path("/tmp/kavach-t-named-audit-");
+    var chain = audit_chain_open(log, "scoped-key", 10);
+    var before = audit_chain_len(chain);
+    sandbox_exec_set_audit_chain(chain);
+    assert_eq(_t_stays(al, W, 0, module, "clean", 50), 0, "nor with an audit chain");
+    sandbox_exec_set_audit_chain(0);
+    assert_eq(audit_chain_len(chain) - before, 102, "which has two records of each");
+    var e = audit_chain_record(chain, "after", "the arena was reset");
+    assert_eq(audit_entry_verify(e, "scoped-key", 10), 1, "and goes on from the last");
+    sys_unlink(log);
+
+    assert(_t_stays(0, W, 0, module, "clean", 10) > 20000, "(on the heap, 2 kB and more of each stay)");
+
+    # The results are the sandbox's, and nothing process-wide is left pointing at them.
+    var sb = _t_scoped_exec(0, W, policy_minimal(), module, warn);
+    assert_eq(sandbox_exec_last_scan_result(), sandbox_last_scan_result(sb), "with no allocator, as ever");
+    assert(sandbox_last_scan_result(sb) != 0, "there is a scan");
+    var count = vec_len(ScanResult_findings(sandbox_last_scan_result(sb)));
+    assert(count > 0, "with findings");
+    sb = _t_scoped_exec(al, W, policy_minimal_a(al), module, warn);
+    assert_eq(vec_len(ScanResult_findings(sandbox_last_scan_result(sb))), count, "with one, the sandbox's has as many");
+    assert_eq(sandbox_exec_last_scan_result(), 0, "and the process's reads 0");
+    assert_eq(sandbox_exec_last_assessment(), 0, "...as does its assessment");
+    assert_eq(ThreatAssessment_finding_count(sandbox_last_assessment(sb)), count, "...which the sandbox has");
+    sandbox_destroy(sb);
+    assert_eq(Sandbox_state(sb), SandboxState.DESTROYED, "a destroyed sandbox can be read until the reset");
+
+    _t_aa_arena = arena_new_growable(4096);
+    var aa = allocator_new(&_t_aa_alloc, 0, &_t_aa_free, &_t_aa_reset, 0);
+    var ap = policy_basic_a(aa);
+    if (spawn_seccomp_available() == 0) { ap = policy_minimal_a(aa); }
+    sb = _t_scoped_exec(aa, W, ap, module, warn);
+    assert(sandbox_last_scan_result(sb) != 0, "a module runs on memory that is not zero,");
+    assert_eq(vec_len(ScanResult_findings(sandbox_last_scan_result(sb))), count, "with the same findings");
+    assert_eq(ThreatAssessment_finding_count(sandbox_last_assessment(sb)), count, "and assessment");
+    sb = _t_scoped_exec(aa, P, ap, "/bin/echo AKIAIOSFODNN7EXAMPLE", "");
+    assert_eq(ScanResult_verdict(sandbox_last_scan_result(sb)), ScanVerdict.BLOCK, "and so does a command");
+    reset_via(aa);
+
+    wasm_binary_set(0);
+    sys_unlink(stand_in);
+    sys_unlink(module);
+    return 0;
+}
+
 # 3.14.10: `cstr_contains` goes through the stdlib's search, which reads a word at a
 # time. Against a search written here, over every offset, length and near miss that two
 # words' worth of text has.
@@ -12422,6 +12611,8 @@ fn main() {
     test_wasm_limits_reach_the_argv();
     test_wasm_limits_bind_a_real_guest();
     test_wasm_stdin_does_not_deadlock();
+    test_a_program_names_its_wasmtime();
+    test_execs_give_back_their_memory();
     return assert_summary();
 }
 

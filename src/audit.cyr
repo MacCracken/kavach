@@ -59,8 +59,10 @@ struct KavachAuditEntry {
 # wins", so calls to the loser silently mis-bound. cyrius 6.6.2 makes a same-name
 # different-arity duplicate a hard error, which is what surfaced it. kavach's is
 # the one that moved: one caller here, against agnostik's five.
-fn kavach_audit_entry_new() {
-    var e = alloc(48);
+fn kavach_audit_entry_new() { return _audit_entry_new(0); }
+
+fn _audit_entry_new(a) {
+    var e = kv_alloc_a(a, 48);
     KavachAuditEntry_set_event_type(e, "");
     KavachAuditEntry_set_payload(e, "");
     KavachAuditEntry_set_timestamp(e, "");
@@ -102,11 +104,11 @@ fn kavach_lock_cell(cell) { return cell; }
 
 # Compute HMAC-SHA256 over a cstr message; return 65-byte hex cstr.
 # Returns 0 on null msg (propagated overflow from upstream).
-fn _hmac_hex(key, key_len, msg) {
+fn _hmac_hex(a, key, key_len, msg) {
     if (msg == 0) { return 0; }
     var raw[32];
     hmac_sha256(key, key_len, msg, strlen(msg), &raw);
-    var out = alloc(65);
+    var out = kv_alloc_a(a, 65);
     hex_encode32(&raw, out);
     return out;
 }
@@ -115,7 +117,7 @@ fn _hmac_hex(key, key_len, msg) {
 # Sizes are checked-summed to defend against overflow — if any input
 # is malformed, returns 0 and the HMAC site will observe a null msg.
 # (All callers already guard against a null return before hashing.)
-fn _sign_input(serial, event_type, payload, timestamp, prev_hmac) {
+fn _sign_input(a, serial, event_type, payload, timestamp, prev_hmac) {
     var serial_buf[24];
     var serial_len = fmt_int_buf(serial, &serial_buf);
     var user_lens = checked_sum4(strlen(event_type), strlen(payload),
@@ -123,7 +125,7 @@ fn _sign_input(serial, event_type, payload, timestamp, prev_hmac) {
     if (user_lens < 0) { return 0; }
     var total = checked_add(user_lens, serial_len + 5);
     if (total < 0) { return 0; }
-    var buf = alloc_checked(total);
+    var buf = kv_alloc_checked_a(a, total);
     if (buf == 0) { return 0; }
     var pos = 0;
     memcpy(buf + pos, &serial_buf, serial_len); pos = pos + serial_len;
@@ -144,11 +146,11 @@ fn _sign_input(serial, event_type, payload, timestamp, prev_hmac) {
 # Timestamp is epoch-seconds decimal (digits-only; no escape needed).
 # Hmac + prev_hmac are hex (64 chars or empty; no escape needed).
 # See ADR-005 §C2.
-fn _entry_to_jsonl(entry) {
+fn _entry_to_jsonl(a, entry) {
     var serial_buf[24];
     var slen = fmt_int_buf(KavachAuditEntry_serial(entry), &serial_buf);
-    var ev = oci_json_escape(KavachAuditEntry_event_type(entry));
-    var pl = oci_json_escape(KavachAuditEntry_payload(entry));
+    var ev = oci_json_escape_a(a, KavachAuditEntry_event_type(entry));
+    var pl = oci_json_escape_a(a, KavachAuditEntry_payload(entry));
     var ts = KavachAuditEntry_timestamp(entry);
     var h = KavachAuditEntry_hmac(entry);
     var ph = KavachAuditEntry_prev_hmac(entry);
@@ -157,7 +159,7 @@ fn _entry_to_jsonl(entry) {
     if (user_lens < 0) { return 0; }
     var cap = checked_add(user_lens, slen + 256);
     if (cap < 0) { return 0; }
-    var buf = alloc_checked(cap);
+    var buf = kv_alloc_checked_a(a, cap);
     if (buf == 0) { return 0; }
     var pos = 0;
     var prefix = "{\"serial\":";
@@ -219,7 +221,7 @@ fn _entry_to_jsonl(entry) {
 # goes out with one in front of it, in the same single write. The fragment
 # keeps a line of its own. Only a byte actually read decides: a failed read
 # adds nothing.
-fn _audit_append(path, line, len) {
+fn _audit_append(a, path, line, len) {
     var fd = file_open(path, O_RDWR | O_CREAT | O_APPEND, 384);   # 0600; RDWR reads the last byte
     if (fd < 0) { return fd; }
     #ifndef CYRIUS_TARGET_AGNOS
@@ -251,7 +253,7 @@ fn _audit_append(path, line, len) {
             xlseek(fd, base, 0);
         }
         elif (load8(&last) != 10) {
-            out = alloc(len + 1);
+            out = kv_alloc_a(a, len + 1);
             store8(out, 10);
             memcpy(out + 1, line, len);
             olen = len + 1;
@@ -304,32 +306,39 @@ fn audit_chain_open(log_path, hmac_key, hmac_key_len) {
 # Record an event. event_type and payload must be cstrs; payload should be
 # pre-serialized (no escape handling here).
 fn audit_chain_record(chain, event_type, payload) {
+    return audit_chain_record_a(0, chain, event_type, payload);
+}
+
+# The same with the entry and its strings from allocator `a` (`kv_alloc_a`). The chain keeps
+# its head in memory of its own, so it needs nothing of `a` once this returns; the entry,
+# which holds `event_type` and `payload`, is gone when `a` is reset.
+fn audit_chain_record_a(a, chain, event_type, payload) {
     # SAFETY: `lock` is the chain's sixth field, at +40 of AUDIT_CHAIN_SIZE (120),
     # which `audit_chain_open` allocates and zeroes.
     var m = kavach_lock_cell(chain + 40);
     mutex_lock(m);
-    var entry = _audit_chain_record_locked(chain, event_type, payload);
+    var entry = _audit_chain_record_locked(a, chain, event_type, payload);
     mutex_unlock(m);
     return entry;
 }
 
-fn _audit_chain_record_locked(chain, event_type, payload) {
+fn _audit_chain_record_locked(a, chain, event_type, payload) {
     var serial = AuditChain_next_serial(chain);
     var ts_buf[24];
     var ts_len = fmt_int_buf(clock_epoch_secs(), &ts_buf);
-    var timestamp = alloc(ts_len + 1);
+    var timestamp = kv_alloc_a(a, ts_len + 1);
     memcpy(timestamp, &ts_buf, ts_len);
     store8(timestamp + ts_len, 0);
 
     # The entry's own copy: the chain's is written over by the next record.
     var head = AuditChain_last_hmac(chain);
-    var prev = alloc(strlen(head) + 1);
+    var prev = kv_alloc_a(a, strlen(head) + 1);
     memcpy(prev, head, strlen(head) + 1);
-    var msg = _sign_input(serial, event_type, payload, timestamp, prev);
-    var hmac_hex = _hmac_hex(AuditChain_hmac_key(chain),
+    var msg = _sign_input(a, serial, event_type, payload, timestamp, prev);
+    var hmac_hex = _hmac_hex(a, AuditChain_hmac_key(chain),
       AuditChain_hmac_key_len(chain), msg);
 
-    var entry = kavach_audit_entry_new();
+    var entry = _audit_entry_new(a);
     KavachAuditEntry_set_serial(entry, serial);
     KavachAuditEntry_set_event_type(entry, event_type);
     KavachAuditEntry_set_payload(entry, payload);
@@ -337,11 +346,11 @@ fn _audit_chain_record_locked(chain, event_type, payload) {
     KavachAuditEntry_set_hmac(entry, hmac_hex);
     KavachAuditEntry_set_prev_hmac(entry, prev);
 
-    var line = _entry_to_jsonl(entry);
+    var line = _entry_to_jsonl(a, entry);
     # All or nothing (see _audit_append): a refused record leaves the log as it
     # was and the chain head where it was, so the next record starts on a line
     # of its own.
-    if (_audit_append(AuditChain_log_path(chain), line, strlen(line)) < 0) {
+    if (_audit_append(a, AuditChain_log_path(chain), line, strlen(line)) < 0) {
         kavach_err_print(KAVACH_ERR_IO_ERROR, "audit chain write failed");
         return 0;
     }
@@ -363,12 +372,12 @@ fn audit_chain_len(chain) {
 # side-channel attacks on the signing key. See ADR-005 §C1.
 # Returns 1 if valid, 0 otherwise.
 fn audit_entry_verify(entry, key, key_len) {
-    var msg = _sign_input(KavachAuditEntry_serial(entry),
+    var msg = _sign_input(0, KavachAuditEntry_serial(entry),
       KavachAuditEntry_event_type(entry),
       KavachAuditEntry_payload(entry),
       KavachAuditEntry_timestamp(entry),
       KavachAuditEntry_prev_hmac(entry));
-    var expected = _hmac_hex(key, key_len, msg);
+    var expected = _hmac_hex(0, key, key_len, msg);
     return ct_streq(expected, KavachAuditEntry_hmac(entry));
 }
 

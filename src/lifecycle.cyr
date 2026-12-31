@@ -88,8 +88,11 @@ struct ExecResult {
 
 var EXEC_RESULT_SIZE = 64;
 
-fn exec_result_new() {
-    var r = alloc(EXEC_RESULT_SIZE);
+fn exec_result_new() { return exec_result_new_a(0); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn exec_result_new_a(a) {
+    var r = kv_alloc_a(a, EXEC_RESULT_SIZE);
     var i = 0;
     while (i < EXEC_RESULT_SIZE) { store64(r + i, 0); i = i + 8; }
     ExecResult_set_stdout(r, "");
@@ -174,23 +177,30 @@ struct SandboxConfig {
     wasm_max_memories;
     wasm_grow_returns_failure;
     capabilities;
+    allocator;
 }
 
-# 176: `capabilities` appended (3.14.5), so no existing field offset moves; the same
-# discipline the five `wasm_*` fields followed at 168 (3.14.4), `stdin_inherit` at
-# 128, `env` at 120, `fuel` at 112, `stdin`/`stdin_len` at 104 and `require_ns` at 88.
-var SANDBOX_CONFIG_SIZE = 176;
+# 184: `allocator` appended (3.14.11), so no existing field offset moves; the same
+# discipline `capabilities` followed at 176 (3.14.5), the five `wasm_*` fields at 168
+# (3.14.4), `stdin_inherit` at 128, `env` at 120, `fuel` at 112, `stdin`/`stdin_len` at
+# 104 and `require_ns` at 88.
+var SANDBOX_CONFIG_SIZE = 184;
 
 # Defaults match Rust's SandboxConfig::default():
 #   backend=Process, policy=basic(), timeout_ms=30000, inner_backend=-1 (none)
-fn config_new() {
-    var c = alloc(SANDBOX_CONFIG_SIZE);
+fn config_new() { return config_new_a(0); }
+
+# A config from allocator `a` (3.14.11), with its default policy, and with `a` for all that
+# its sandboxes take (`config_allocator`). 0 is the heap.
+fn config_new_a(a) {
+    var c = kv_alloc_a(a, SANDBOX_CONFIG_SIZE);
     var i = 0;
     while (i < SANDBOX_CONFIG_SIZE) { store64(c + i, 0); i = i + 8; }
     SandboxConfig_set_backend(c, KavachBackend.PROCESS);
-    SandboxConfig_set_policy(c, policy_basic());
+    SandboxConfig_set_policy(c, policy_basic_a(a));
     SandboxConfig_set_timeout_ms(c, 30000);
     SandboxConfig_set_inner_backend(c, 0 - 1);
+    SandboxConfig_set_allocator(c, a);
     return c;
 }
 
@@ -388,18 +398,68 @@ fn config_env(c, v) { SandboxConfig_set_env(c, v); return c; }
 # and `score_backend`, which takes a policy, does not see it.
 fn config_capabilities(c, v) { SandboxConfig_set_capabilities(c, v); return c; }
 
+# Where a sandbox of this config takes its memory from (3.14.11): `a`, one of cyrius's
+# Allocators (lib/alloc.cyr), or 0 for the heap, which is the default and gives nothing
+# back. For a program that runs payloads for as long as it lives: with an arena, a run
+# costs nothing once the arena has been reset.
+#
+#     var al = arena_allocator_growable(4096);     # once, one for each thread
+#     while (more) {
+#         var c = config_new_a(al);                # a policy: policy_minimal_a(al)
+#         ...
+#         var box = sandbox_create(c);
+#         var r = wasm_exec(box, "/srv/a.wasm");   # or sandbox_exec
+#         ...                                      # copy what outlives the run
+#         sandbox_destroy(box);
+#         reset_via(al);
+#     }
+#
+# From `a` come the sandbox, the run's argv, environment block, filter and capture, what
+# the guard finds, the result with its two texts, the gate's findings and redactions, the
+# threat assessment, an attestation nonce, and an audit record's strings.
+#
+# ⛔ RESETTING `a` ENDS ALL OF THEM, the result's texts and `sandbox_last_scan_result`
+# included. kavach gives none of it back itself: `sandbox_destroy` still changes the state
+# and nothing else, because callers read a destroyed sandbox and its result. An Allocator
+# that wants each block back (`fl_allocator`) therefore never gets one.
+#
+# ⚠ One run at a time for each allocator: an arena has no lock, so two threads need two.
+#
+# ⚠ The process-wide `sandbox_exec_last_scan_result` and `_last_assessment` read 0 after a
+# run with an allocator, for they would point into it after its reset: read the sandbox's.
+#
+# ⚠ Still from the heap: the argv, spec and bundle of the OCI, gVisor, SY-agnos, SGX, SEV,
+# TDX and Firecracker backends (their captures and results come from `a`), a spawned or
+# persistent process, an attestation's result, and `merge_policies`.
+#
+# A block `a` refuses is taken from the heap (`kv_alloc_a`), so an arena that is too small
+# leaks and does not fail.
+fn config_allocator(c, a) { SandboxConfig_set_allocator(c, a); return c; }
+
+# The allocator of `sandbox`'s config, or 0 for the heap.
+fn _sandbox_allocator(sandbox) {
+    if (sandbox == 0) { return 0; }
+    var c = Sandbox_config(sandbox);
+    if (c == 0) { return 0; }
+    return SandboxConfig_allocator(c);
+}
+
 # Build a NULL-terminated envp from a vec of "KEY=VALUE" cstrs. `v == 0` (the
 # default) yields the empty envp every kavach exec path used unconditionally
 # before 3.12.0, so an unset config is bit-for-bit the old behaviour.
 #[must_use]
-fn kv_envp_from_vec(v) {
+fn kv_envp_from_vec(v) { return kv_envp_from_vec_a(0, v); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+#[must_use]
+fn kv_envp_from_vec_a(a, v) {
     if (v == 0) {
-        var e0 = alloc(8);
+        var e0 = kv_alloc_a(a, 8);
         store64(e0, 0);
         return e0;
     }
     var n = vec_len(v);
-    var envp = alloc((n + 1) * 8);
+    var envp = kv_alloc_a(a, (n + 1) * 8);
     var i = 0;
     while (i < n) {
         store64(envp + i * 8, vec_get(v, i));
@@ -472,7 +532,7 @@ fn sandbox_create(config) {
         kavach_err_print(KAVACH_ERR_BACKEND_UNAVAILABLE, os_backend_name(b));
         return 0;
     }
-    var s = alloc(SANDBOX_SIZE);
+    var s = kv_alloc_a(SandboxConfig_allocator(config), SANDBOX_SIZE);
     memset(s, 0, SANDBOX_SIZE);
     Sandbox_set_id(s, rand_u64());
     Sandbox_set_config(s, config);
@@ -490,7 +550,7 @@ fn sandbox_create(config) {
 fn _sandbox_command_argv(sandbox, command) {
     var argv = Sandbox_argv(sandbox);
     if (argv != 0) { return argv; }
-    return _split_command(command);
+    return _split_command_a(_sandbox_allocator(sandbox), command);
 }
 
 # 1 when `s` is what _split_command hands back unchanged: not empty, no space,
@@ -513,7 +573,10 @@ fn _kv_arg_is_word(s) {
 # ⛔ The first element must be a word. The guard's blocklist reads the first
 # word of this text as the program, so an argv[0] of "/tmp/a b/bash" would show
 # it "a" and then exec a file named bash.
-fn _kv_argv_command(argv) {
+fn _kv_argv_command(argv) { return _kv_argv_command_a(0, argv); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn _kv_argv_command_a(a, argv) {
     if (argv == 0) { return 0; }
     var n = vec_len(argv);
     if (n == 0) { return 0; }
@@ -525,7 +588,7 @@ fn _kv_argv_command(argv) {
         if (cap < 0) { return 0; }
         i = i + 1;
     }
-    var buf = alloc_checked(cap);
+    var buf = kv_alloc_checked_a(a, cap);
     if (buf == 0) { return 0; }
     var pos = 0;
     i = 0;

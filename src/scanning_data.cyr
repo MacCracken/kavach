@@ -431,7 +431,7 @@ fn _dg_soc2(text, lower, result) {
 
 fn data_scan(text, result) {
     var n = strlen(text);
-    var lower = alloc(n + 1);
+    var lower = kv_alloc_a(ScanResult_allocator(result), n + 1);
     str_to_lower_into(text, lower);
 
     _data_scan_pii(text, lower, result);

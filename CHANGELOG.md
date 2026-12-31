@@ -7,6 +7,136 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.11] — 2026-12-31
+
+What kiran found writing scripts for its games, in four issues of 2026-12-30, of which three are repaired. A program can name the one
+`wasmtime` its modules run on. A run takes its memory from an allocator the config names, so nothing of it stays on the heap. And a
+bundle of its own, `dist/kavach-wasm.cyr`, runs modules on Windows as well. The fourth, modules that stay compiled, is a decision for
+the maintainer; its [issue](docs/development/issues/2026-12-30-modules-that-stay-compiled.md) has the measurements and a
+recommendation, and stays open. **2491** assertions on x86-64, from
+2445, **1982** on aarch64 under qemu, from 1941, and the profile's own suite: **113** on Linux and **139** under wine.
+
+### ⚠ Behaviour changes
+
+- **A relative HOME no longer finds a wasmtime.** `$HOME/.cargo/bin/wasmtime` is looked for only where HOME is absolute. A relative
+  one gave a relative path, which is not pinned and is exec'd by what the working directory holds.
+- **The WASM backend's error for a missing wasmtime reads differently.** It said "wasmtime not found in PATH", and nothing looks in
+  PATH. It names the three places that are looked at, and `wasm_binary_set`.
+- **`file_write_secure_modal` refuses on Windows**, where there is no mode to set. kavach did not build there before.
+
+A config that names no allocator and a program that names no wasmtime run as they did.
+
+### Added
+
+- **`wasm_binary_set(path)`**: the wasmtime that modules run on, this one and no other
+  ([issue](docs/development/issues/archived/2026-12-30-a-wasmtime-of-the-programs-own.md),
+  [ADR-014](docs/adr/014-the-wasmtime-a-program-names.md)). The path is absolute, and the file is checked once and kept open. Each
+  run execs that file, so one put at the path later does not run. A name that is refused (-1) leaves no wasmtime, and not the
+  system's in its place. 0 takes the name back.
+- **`config_allocator(c, a)`, `config_new_a(a)`, `policy_new_a(a)`** and `policy_minimal_a`, `policy_basic_a`, `policy_strict_a`: a
+  cyrius Allocator, such as an arena, that a sandbox and its runs take their memory from
+  ([ADR-013](docs/adr/013-an-allocator-in-the-config.md)). The WASM, process and noop backends, the gate, the threat assessment and an
+  audit record all use it, through forms of their functions that end in `_a` (`check_command_a`, `gate_apply_a`, `classify_threat_a`,
+  `audit_chain_record_a`, `confine_capture_new_a`, …). A block it refuses comes from the heap, so a small arena never costs a
+  payload one of its limits.
+- **The `[lib.wasm]` profile, `dist/kavach-wasm.cyr`**: the policy, the config, the sandbox and `wasm_exec`, for Linux and Windows
+  ([issue](docs/development/issues/archived/2026-12-30-modules-on-windows.md),
+  [ADR-015](docs/adr/015-the-wasm-profile-and-windows.md)). 343,625 bytes of source against 740,138 for `dist/kavach.cyr`, 15 stdlib leaves,
+  and no sigil, `sandhi` or TLS.
+  - **On Linux** it is the same code as before: the pin, landlock and the filter on wasmtime, the capability bound.
+  - **On Windows wasmtime is the whole boundary.** A policy that asks for seccomp or landlock is refused, which the default of
+    `config_new()` does: name `policy_minimal()`. `src/win_capture.cyr` starts the program in a job object that ends it and all it
+    started, at the deadline or with kavach; hands it three pipe ends by an explicit list and `SystemRoot`, and nothing else; and
+    keeps the named file open so that nobody can replace it.
+  - ⚠ **Run under wine, with a stand-in for wasmtime. No real `wasmtime.exe` was tried, and no real Windows.** CI has a
+    `windows-native` job for the stand-in, informational until it has been seen to pass.
+- `ConfineCapture_pin`: a caller of `confine_capture_run` can hand it a pinned binary.
+
+### Fixed
+
+- **A run left its memory on the heap for good** ([issue](docs/development/issues/archived/2026-12-30-memory-that-stays-for-each-call.md)).
+  `alloc_used()` over 1,000 calls of a module that does nothing, with wasmtime 52.0.1, bytes for each call:
+
+  | | 3.14.10 | 3.14.11, no allocator | 3.14.11, an arena reset after each |
+  |---|---|---|---|
+  | `wasm_exec`, `policy_minimal()` | 1,424 | 1,464 | **0** |
+  | `sandbox_exec`, `policy_minimal()` | 2,672 | 2,720 | **0** |
+  | `wasm_exec`, `policy_basic()` | 1,936 | 1,984 | **0** |
+  | `sandbox_exec`, `policy_basic()` | 3,184 | 3,240 | **0** |
+
+  The 40 to 56 bytes more without one are the fields that carry it.
+- `getenv("HOME")` was asked, and its answer copied onto the heap, on every look for a wasmtime that is not in `/usr`. Once now.
+- `cgroup_supported` took 512 bytes of the heap for each run with a limit, and reads into the stack now.
+
+### Changed
+
+- Code that is Linux's alone is under `#ifdef CYRIUS_TARGET_LINUX` where it was under `#ifndef CYRIUS_TARGET_AGNOS`, in `util`,
+  `security`, `confine` and `backend_wasm`. Built from that change alone, `src/main.cyr` was byte for byte the same for x86-64,
+  aarch64 and agnos.
+- `SANDBOX_CONFIG_SIZE` 184, from 176, `SANDBOX_POLICY_SIZE` 184, from 176, `SCAN_RESULT_SIZE` 32, from 24, and
+  `CONFINE_CAPTURE_SIZE` 176, from 160. Each is appended to, so no field moves.
+- `sandbox_exec_last_scan_result` and `sandbox_exec_last_assessment` read 0 after an exec whose config names an allocator. The
+  sandbox's own, `sandbox_last_scan_result` and `sandbox_last_assessment`, are there until its reset.
+- `src/util.cyr` includes `lib/process.cyr`: once the confine modules compiled for Windows, distlib left the leaf out of
+  `dist/kavach-confine.deps` (CLAUDE.md, hazard 5). `check-bundles.py` caught it.
+- `scripts/check-bundles.py` builds `dist/kavach-wasm.cyr` for Windows too, and `scripts/check-symbols.py` reads that profile's
+  names a second time as Windows sees them.
+
+### Documentation
+
+- ADR-013, ADR-014 and ADR-015, and a guide, [Running WASM modules](docs/guides/wasm-modules.md).
+- **`SECURITY.md` says what holds a module on Windows**, and that a wasmtime with no landlock rule on it runs native code out of
+  its own cache, `~/.cache/wasmtime`. Measured: a file changed there made its own system call in place of the module. It is not
+  new, and is a decision that goes with the open issue.
+
+### Tests
+
+- **`tests/wasm_profile.tcyr`**, a suite for the profile, with the test program itself standing in for wasmtime: it is run and
+  heard, 700,000 bytes each way, too much said on either stream, the deadline, the arguments, what it inherits, the name and what
+  it holds, 1,000 runs that leave nothing, four threads. 113 assertions on Linux,
+  139 under wine 11.23 (one group of them only in a UTF-8 locale, as wine makes no file with another name in the C locale). It skips
+  itself under qemu-user, which cannot start an aarch64 program from one; CI's native aarch64 job runs it. Behind a script that starts
+  qemu again, 107 of its assertions passed on aarch64 and two failed, both on the name of the program, which is then the script's.
+- **`test_a_program_names_its_wasmtime`** and **`test_execs_give_back_their_memory`** in the main suite: `sandbox_exec` with findings,
+  a withheld output, a refused command, a filter, landlock rules, a port and an audit chain, each leaving 0 bytes.
+- `test_config_stdin` asserts the config's new size: 184, where it had 176.
+- **Mutants.** 29 changes to the new code, one at a time: 16 to the Linux side and the allocator, 13 to `src/win_capture.cyr` and the
+  refusals. 28 fail a test or hang the suite; three of those were missed at first, and the tests were tightened until they were not.
+  One is still missed: what a program wrote last is read from the pipes after its end, and without that step nothing was lost here,
+  since the threads had always read it by then.
+- The arena in the memory tests hands out blocks filled with 0xAA once, and refuses every block once.
+
+### Benchmarks
+
+3.14.10 as it shipped against this release, both built with cyrius 6.7.24: ten interleaved runs a side, pinned to one CPU of a busy
+machine (load 23 to 29 on 16 cores). The ranges of all 33 rows overlap, which reads as no measured change. The fastest of each:
+
+| | 3.14.10 | 3.14.11 |
+|---|---|---|
+| `process_exec_echo` | 3.87 ms | 3.78 ms |
+| `process_exec_echo_arena`, new | | 3.66 ms |
+| `process_exec_confined` | 4.01 ms | 4.32 ms |
+| `process_exec_large_output` | 137.9 ms | 137.9 ms |
+| `gate_clean_output` | 125 µs | 129 µs |
+| `sandbox_full_lifecycle` | 7.76 µs | 8.49 µs |
+| `config_builder_full` | 182 ns | 199 ns |
+| `cgroup_wrap_argv` | 415 ns | 501 ns |
+
+`benches/bench-history.csv` has all 34 benches as `3.14.11`, one run at a load of 17.
+
+### Verified
+
+`tests/kavach.tcyr` on x86-64 and on aarch64 under qemu 11.1.4, `tests/wasm_profile.tcyr` on x86-64 and under wine,
+`tests/samay_integration.tcyr` (12 of 12; it includes `src/util.cyr` and `src/security.cyr` now, which a policy needs), the fuzzer,
+`cyrius fmt --check` on every source and test file, `cyrius lint` with 0 warnings on `src/`, `cyrius vet`, `cyrius deps --locked`,
+`cyrius distlib --all`, both scripts, builds for `--aarch64` and `--agnos`, and CI's security scan and documentation checks run
+locally. A project with only `dist/kavach-wasm.cyr` and its sidecar's stdlib ran a module on wasmtime 52.0.1, and builds for Windows
+and aarch64.
+
+Not run: CI itself, its new Windows job among it; the suite as root; a real Windows and a real `wasmtime.exe`. Under wine 11.23 the
+prefix stuck three times, each after hundreds of processes or more: every new one, wine's own `cmd` too, waited for wine's font mutex.
+`wineserver -k` cured it, and the runs meanwhile ended at their deadline.
+
 ## [3.14.10] — 2026-12-24
 
 kavach moves to cyrius 6.7.24, whose stdlib carries sigil 3.14.9. That sigil reads Intel's TDX quote layout and quote v5, so

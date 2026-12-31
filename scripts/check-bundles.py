@@ -14,6 +14,9 @@ failed build and on any `undefined function` warning, reachable or not: cyrius
 refuses to emit a binary only for a reachable one, and a consumer's own code
 decides what is reachable.
 
+A bundle that is for Windows too (`WINDOWS`, 3.14.11) is built with `--win` as well,
+to the same two rules.
+
 Run from the repo root after `cyrius distlib --all`. Exit 0 when every bundle
 compiles, 1 otherwise.
 """
@@ -24,6 +27,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+WINDOWS = {"dist/kavach-wasm.cyr"}
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -62,15 +67,17 @@ def check(bundle, version):
         d = subprocess.run(["cyrius", "deps"], cwd=tmp, capture_output=True, text=True)
         if d.returncode != 0:
             return [f"{bundle}: cyrius deps failed\n{d.stdout}{d.stderr}"]
-        b = subprocess.run(["cyrius", "build", "main.cyr", "consumer"], cwd=tmp,
-                           capture_output=True, text=True)
-        out = b.stdout + b.stderr
-        bad = sorted(set(re.findall(r"undefined function '([^']+)'", out)))
         errs = []
-        if bad:
-            errs.append(f"{bundle}: undefined with only its sidecar's stdlib: {', '.join(bad)}")
-        if b.returncode != 0:
-            errs.append(f"{bundle}: build failed\n{out[-2000:]}")
+        for flags in [[], ["--win"]] if bundle in WINDOWS else [[]]:
+            name = " ".join([bundle] + flags)
+            b = subprocess.run(["cyrius", "build"] + flags + ["main.cyr", "consumer"], cwd=tmp,
+                               capture_output=True, text=True)
+            out = b.stdout + b.stderr
+            bad = sorted(set(re.findall(r"undefined function '([^']+)'", out)))
+            if bad:
+                errs.append(f"{name}: undefined with only its sidecar's stdlib: {', '.join(bad)}")
+            if b.returncode != 0:
+                errs.append(f"{name}: build failed\n{out[-2000:]}")
         return errs
 
 
@@ -86,7 +93,9 @@ def main():
     if errs:
         print("\n".join(errs))
         return 1
-    print(f"check-bundles: ok — {len(bundles)} bundles compile with only their sidecar's stdlib")
+    also = len(WINDOWS & set(bundles))
+    print(f"check-bundles: ok — {len(bundles)} bundles compile with only their sidecar's stdlib, "
+          f"{also} for Windows too")
     return 0
 
 

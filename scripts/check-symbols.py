@@ -23,8 +23,12 @@ ai-hwaccel):
      and sigil also define) are reported, not failed.
 
 Code under `#ifdef CYRIUS_TARGET_MACOS` / `CYRIUS_TARGET_WIN` is skipped, and so
-are the macOS / Windows-only stdlib peers: kavach does not build for either.
+are the macOS / Windows-only stdlib peers: the bundle does not build for either.
 Every other conditional is read with both arms, which can only over-report.
+
+The `[lib.wasm]` profile does build for Windows (3.14.11), so its modules are held
+to the same three rules a second time as Windows reads them: the Windows arms and
+the Windows stdlib peers in, the Linux, macOS and agnos ones out.
 
 Known exceptions go in scripts/symbol-allow.txt, one name per line, each with a
 `#` comment saying why it is safe. Empty at 3.12.9.
@@ -41,8 +45,12 @@ import re
 import sys
 from collections import defaultdict
 
-SKIP_SYMBOLS = {"CYRIUS_TARGET_MACOS", "CYRIUS_TARGET_WIN"}
+# What a reading takes as not defined, and as defined.
+UNIX = ({"CYRIUS_TARGET_MACOS", "CYRIUS_TARGET_WIN"}, set())
+WINDOWS = ({"CYRIUS_TARGET_MACOS", "CYRIUS_TARGET_LINUX", "CYRIUS_TARGET_AGNOS", "CYRIUS_TARGET_CX"},
+           {"CYRIUS_TARGET_WIN"})
 SKIP_FILES = re.compile(r"_(macos|win|windows)\.cyr$")
+SKIP_FILES_WINDOWS = re.compile(r"(_(macos|agnos|cx|linux)|syscalls_linux_common)\.cyr$")
 
 FN = re.compile(r"^fn\s+([A-Za-z_]\w*)\s*\(")
 VAR = re.compile(r"^var\s+([A-Za-z_]\w*)(?:\s*=\s*([^;]+);)?")
@@ -66,15 +74,16 @@ def strip_comment(line):
     return "".join(out)
 
 
-def live_lines(path):
+def live_lines(path, target):
     """(lineno, text) for every line outside a skipped platform block."""
+    undefined, defined = target
     stack = []  # one entry per open conditional: True when this arm is skipped
     for lineno, raw in enumerate(open(path, errors="replace"), 1):
         raw = raw.rstrip("\n")
         m = IFDEF.match(raw)
         if m:
             kind, sym = m.groups()
-            stack.append(kind == "ifdef" and sym in SKIP_SYMBOLS)
+            stack.append(sym in (undefined if kind == "ifdef" else defined))
             continue
         if ELSE.match(raw):
             # The other arm of a skipped `#ifdef MACOS` is the non-macOS code:
@@ -105,10 +114,10 @@ def int_literal(value):
         return None
 
 
-def definitions(path):
+def definitions(path, target=UNIX):
     """[(name, kind, lineno, value)] for the top-level definitions in `path`."""
     out = []
-    lines = list(live_lines(path))
+    lines = list(live_lines(path, target))
     i, derive = 0, False
     while i < len(lines):
         lineno, raw = lines[i]
@@ -182,11 +191,11 @@ def definitions(path):
     return out
 
 
-def lib_modules(manifest="cyrius.cyml"):
+def lib_modules(profile="lib", manifest="cyrius.cyml"):
     text = strip_comment_block(open(manifest).read())
-    m = re.search(r"^\[lib\]\s*$(.*?)^\[", text, re.M | re.S)
+    m = re.search(rf"^\[{re.escape(profile)}\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
     if not m:
-        sys.exit("check-symbols: no [lib] section in cyrius.cyml")
+        sys.exit(f"check-symbols: no [{profile}] section in cyrius.cyml")
     return re.findall(r'"([^"]+\.cyr)"', m.group(1))
 
 
@@ -204,26 +213,16 @@ def load_allow(path="scripts/symbol-allow.txt"):
     return allow
 
 
-def collect(paths):
+def collect(paths, target=UNIX):
     table = defaultdict(list)
     for p in paths:
-        for name, kind, lineno, value in definitions(p):
+        for name, kind, lineno, value in definitions(p, target):
             table[name].append((p, kind, lineno, value))
     return table
 
 
-def main(argv):
-    tree = None
-    if "--tree" in argv:
-        tree = argv[argv.index("--tree") + 1]
-
-    kavach = collect(lib_modules())
-    libs = sorted(p for p in glob.glob("lib/*.cyr") if not SKIP_FILES.search(p))
-    if not libs:
-        sys.exit("check-symbols: lib/ is empty; run `cyrius deps` first")
-    lib = collect(libs)
-    allow = load_allow()
-
+def violations(kavach, lib, allow):
+    """The rules' failures for these names, and the constants shared at equal values."""
     failures, equal = [], []
 
     # Rule 1: duplicates inside kavach.
@@ -250,6 +249,26 @@ def main(argv):
                             f"({mine[0]}:{mine[2]}) — also {where}")
         else:
             equal.append(name)
+    return failures, equal
+
+
+def main(argv):
+    tree = None
+    if "--tree" in argv:
+        tree = argv[argv.index("--tree") + 1]
+
+    kavach = collect(lib_modules())
+    every = sorted(glob.glob("lib/*.cyr"))
+    libs = [p for p in every if not SKIP_FILES.search(p)]
+    if not libs:
+        sys.exit("check-symbols: lib/ is empty; run `cyrius deps` first")
+    allow = load_allow()
+    failures, equal = violations(kavach, collect(libs), allow)
+
+    wasm = collect(lib_modules("lib.wasm"), WINDOWS)
+    wlibs = [p for p in every if not SKIP_FILES_WINDOWS.search(p)]
+    on_windows, _ = violations(wasm, collect(wlibs, WINDOWS), allow)
+    failures += [f"on Windows, {f}" for f in on_windows]
 
     if equal:
         print(f"check-symbols: {len(equal)} constants shared with lib/ at equal values "
@@ -276,7 +295,8 @@ def main(argv):
         for f in failures:
             print("  " + f)
         return 1
-    print(f"check-symbols: ok — {len(kavach)} kavach names, {len(libs)} lib/ modules")
+    print(f"check-symbols: ok — {len(kavach)} kavach names, {len(libs)} lib/ modules; "
+          f"{len(wasm)} names and {len(wlibs)} modules on Windows")
     return 0
 
 

@@ -20,11 +20,11 @@ fn determine_verdict(worst, policy) {
 # Combine stdout + "\n" + stderr into a fresh heap cstr. Newline separator
 # prevents false positives at the stdout/stderr boundary.
 fn _concat_with_nl(a, b) {
-    return _concat_scan_buf(a, strlen(a), b, strlen(b));
+    return _concat_scan_buf(0, a, strlen(a), b, strlen(b));
 }
 
 # The buffer the three scanners actually see: `alen` bytes of `a`, a newline,
-# `blen` bytes of `b`, NUL-terminated — with every **interior** NUL rewritten to
+# `blen` bytes of `b`, NUL-terminated, from allocator `al` — with every **interior** NUL rewritten to
 # a newline.
 #
 # **The rewrite is what makes `strlen` correct rather than what works around
@@ -44,8 +44,8 @@ fn _concat_with_nl(a, b) {
 #
 # The artifact itself is untouched: this is a scanning copy. What the caller
 # releases is still its own bytes, NULs and all.
-fn _concat_scan_buf(a, alen, b, blen) {
-    var buf = alloc(alen + blen + 2);
+fn _concat_scan_buf(al, a, alen, b, blen) {
+    var buf = kv_alloc_a(al, alen + blen + 2);
     var i = 0;
     while (i < alen) {
         var c = load8(a + i);
@@ -71,8 +71,13 @@ fn _concat_scan_buf(a, alen, b, blen) {
 #   WARN       → release (optionally redacted)
 #   QUARANTINE → hold, require approval
 #   BLOCK      → reject
-fn gate_apply(result, policy) {
-    var sr = scan_result_new();
+fn gate_apply(result, policy) { return gate_apply_a(0, result, policy); }
+
+# The same with everything it makes from allocator `a` (`kv_alloc_a`): the scan result and
+# its findings, the scanners' copies, and a redacted stdout and stderr, which it sets on
+# `result`.
+fn gate_apply_a(a, result, policy) {
+    var sr = scan_result_new_a(a);
 
     if (ExternalizationPolicy_enabled(policy) == 0) {
         ScanResult_set_verdict(sr, ScanVerdict.PASS);
@@ -89,13 +94,13 @@ fn gate_apply(result, policy) {
     var elen = exec_result_stderr_len(result);
     var total = olen + elen;
     if (total > ExternalizationPolicy_max_artifact_size_bytes(policy)) {
-        scan_result_push(sr, finding_new("gate", Severity.CRITICAL,
+        scan_result_push(sr, finding_new_a(a, "gate", Severity.CRITICAL,
             "size_limit", "output size exceeds limit", 0));
         ScanResult_set_verdict(sr, ScanVerdict.BLOCK);
         return sr;
     }
 
-    var combined = _concat_scan_buf(stdout, olen, stderr, elen);
+    var combined = _concat_scan_buf(a, stdout, olen, stderr, elen);
     secrets_scan(combined, sr);
     code_scan(combined, sr);
     data_scan(combined, sr);
@@ -118,11 +123,11 @@ fn gate_apply(result, policy) {
             # released as a whole one.
             var ol[8];
             store64(&ol, 0);
-            var red_out = secrets_redact_n(stdout, olen, &ol);
+            var red_out = secrets_redact_n_a(a, stdout, olen, &ol);
             if (red_out != 0) { exec_result_set_stdout_n(result, red_out, load64(&ol)); }
             var el[8];
             store64(&el, 0);
-            var red_err = secrets_redact_n(stderr, elen, &el);
+            var red_err = secrets_redact_n_a(a, stderr, elen, &el);
             if (red_err != 0) { exec_result_set_stderr_n(result, red_err, load64(&el)); }
         }
     }

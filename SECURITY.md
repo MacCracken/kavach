@@ -74,6 +74,16 @@ and unblocking conditions:
 - **gVisor's `sandbox_spawn` detaches on the process path.** Since v3.14.8 an OCI sandbox's runs under runc; a gVisor
   sandbox's holds the default set, `pivot_root`, kavach's `/dev` and the `/proc` guard, with no PID namespace of its own,
   and `score_spawn` scores it as that path.
+- **On Windows nothing holds wasmtime itself.** `dist/kavach-wasm.cyr` runs modules there since v3.14.11, and wasmtime is the whole
+  boundary: a fault in it is a way out onto the user's files and network, with the user's rights. There is no landlock, no
+  seccomp filter, no capability bound and no gate, and a policy asking for seccomp or landlock is refused, not run without. What
+  kavach does hold is that the program is the file that was named, that it inherits its three streams and `SystemRoot` alone, and
+  that it ends with all it started at the deadline or with kavach. Run under wine with a stand-in, and with no real
+  `wasmtime.exe` ([ADR-015](docs/adr/015-the-wasm-profile-and-windows.md)).
+- **An unconfined wasmtime keeps compiled modules in the user's cache.** Under a policy with no landlock rules, wasmtime runs
+  with its own code cache, in the home of the user kavach runs as (`~/.cache/wasmtime`), and loads native code from there
+  without a check that it wrote it. Whoever can write to that folder decides what such a run executes. It is the user's own;
+  a policy with a landlock rule, or deny-all, runs with no cache.
 - **The gate has no binary path.** Since v3.14.9 it reads all of a payload's stdout, and the code scanner can quarantine
   binary output (measured: random bytes and an XRGB gradient). It fails closed: the output is withheld, not released.
 - **HTTP credential proxy** — direct env/file/stdin injection and the
@@ -89,6 +99,9 @@ and unblocking conditions:
 
 Resolved since earlier releases:
 
+- **v3.14.11:**
+  - `$HOME/.cargo/bin/wasmtime` was looked for with a relative HOME as well, which gave a relative path: one that is not pinned,
+    and is exec'd by whatever kavach's working directory holds. Only an absolute HOME counts now. CHANGELOG 3.14.11.
 - **v3.14.10:**
   - the tables kavach builds once and keeps lived on the heap. Where a consumer first used kavach inside a cyrius
     allocation scope (`alloc_push`, cyrius 6.7.19) and then reset the scope's allocator, they pointed into memory that held

@@ -106,10 +106,13 @@ fn _vec_contains_stage(v, stage) {
 }
 
 # Classify findings (vec<ScanFinding>) into a ThreatAssessment.
-fn classify_threat(findings) {
-    var assessment = alloc(40);
+fn classify_threat(findings) { return classify_threat_a(0, findings); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn classify_threat_a(a, findings) {
+    var assessment = kv_alloc_a(a, 40);
     ThreatAssessment_set_finding_count(assessment, vec_len(findings));
-    ThreatAssessment_set_kill_chain_stages(assessment, vec_new());
+    ThreatAssessment_set_kill_chain_stages(assessment, kv_vec_new_a(a));
 
     if (vec_len(findings) == 0) {
         ThreatAssessment_set_intent_score_x1000(assessment, 0);
@@ -119,14 +122,14 @@ fn classify_threat(findings) {
     }
 
     var raw_x1000 = 0;
-    var stages = vec_new();
+    var stages = kv_vec_new_a(a);
     var i = 0;
     while (i < vec_len(findings)) {
         var f = vec_get(findings, i);
         raw_x1000 = raw_x1000 + _severity_weight_x1000(ScanFinding_severity(f));
         var st = _category_to_stage(ScanFinding_category(f));
         if (st >= 0) {
-            if (_vec_contains_stage(stages, st) == 0) { vec_push(stages, st); }
+            if (_vec_contains_stage(stages, st) == 0) { kv_vec_push_a(a, stages, st); }
         }
         i = i + 1;
     }

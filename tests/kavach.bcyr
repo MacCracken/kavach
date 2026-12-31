@@ -241,6 +241,22 @@ fn bench_process_exec_echo() {
     return _bench_exec("/bin/echo hi", policy_minimal());
 }
 
+# 3.14.11: the same exec with all it takes from an arena that is reset after it, beside the
+# one above, which leaves it on the heap.
+var _BENCH_ARENA = 0;
+
+fn bench_process_exec_echo_arena() {
+    if (_BENCH_ARENA == 0) { _BENCH_ARENA = arena_allocator_growable(4096); }
+    var cfg = config_new_a(_BENCH_ARENA);
+    config_policy(cfg, policy_minimal_a(_BENCH_ARENA));
+    var s = sandbox_create(cfg);
+    sandbox_transition(s, SandboxState.RUNNING);
+    sandbox_exec(s, "/bin/echo hi");
+    sandbox_destroy(s);
+    reset_via(_BENCH_ARENA);
+    return 0;
+}
+
 # Output past the 64 KiB pipe buffer — what the round-robin drain exists for.
 # A payload that fills a pipe the parent is not draining deadlocks, so this is
 # both a latency figure and a standing check that it does not.
@@ -586,6 +602,10 @@ fn main() {
     var b23 = bench_new("process_exec_echo");
     bench_run(b23, &bench_process_exec_echo, 50);
     vec_push(benches, b23);
+
+    var b39 = bench_new("process_exec_echo_arena");
+    bench_run(b39, &bench_process_exec_echo_arena, 50);
+    vec_push(benches, b39);
 
     var b24 = bench_new("process_exec_large_output");
     bench_run(b24, &bench_process_exec_large_output, 20);

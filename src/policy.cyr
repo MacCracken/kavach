@@ -27,6 +27,7 @@ struct SandboxPolicy {
     attest_tcb_accept;
     network_tcp_bind;
     network_tcp_connect;
+    allocator;
 }
 
 # 104 (3.11.3): `landlock_rules` is appended, so no existing field offset moves
@@ -36,31 +37,46 @@ struct SandboxPolicy {
 # statuses, appended the same way.
 # 176 (3.14.8): the TCP ports a payload with no network may still bind and
 # connect to, behind the two counts that had no list until now.
-var SANDBOX_POLICY_SIZE = 176;
+# 184 (3.14.11): the allocator the policy came from, or 0.
+var SANDBOX_POLICY_SIZE = 184;
 
-fn policy_new() {
-    var p = alloc(SANDBOX_POLICY_SIZE);
+fn policy_new() { return policy_new_a(0); }
+
+# A policy from allocator `a` (3.14.11), for a caller that makes one for each run. What is
+# added to it (`policy_landlock_add`, `policy_network_allow_tcp`, `policy_attest_*`) comes
+# from `a` too, so all of it is gone when `a` is reset. 0 is the heap. See
+# `config_allocator`.
+fn policy_new_a(a) {
+    var p = kv_alloc_a(a, SANDBOX_POLICY_SIZE);
     var i = 0;
     while (i < SANDBOX_POLICY_SIZE) {
         store64(p + i, 0);
         i = i + 8;
     }
+    SandboxPolicy_set_allocator(p, a);
     return p;
 }
 
-fn policy_minimal() {
-    return policy_new();
-}
+fn policy_minimal() { return policy_new_a(0); }
 
-fn policy_basic() {
-    var p = policy_new();
+# `policy_minimal` from allocator `a` (`policy_new_a`).
+fn policy_minimal_a(a) { return policy_new_a(a); }
+
+fn policy_basic() { return policy_basic_a(0); }
+
+# `policy_basic` from allocator `a` (`policy_new_a`).
+fn policy_basic_a(a) {
+    var p = policy_new_a(a);
     SandboxPolicy_set_seccomp_enabled(p, 1);
     SandboxPolicy_set_seccomp_profile(p, "basic");
     return p;
 }
 
-fn policy_strict() {
-    var p = policy_new();
+fn policy_strict() { return policy_strict_a(0); }
+
+# `policy_strict` from allocator `a` (`policy_new_a`).
+fn policy_strict_a(a) {
+    var p = policy_new_a(a);
     SandboxPolicy_set_seccomp_enabled(p, 1);
     SandboxPolicy_set_seccomp_profile(p, "strict");
     SandboxPolicy_set_read_only_rootfs(p, 1);
@@ -103,12 +119,13 @@ fn policy_strict() {
 fn policy_landlock_add(p, path, access) {
     if (p == 0) { return 0 - 1; }
     if (policy_landlock_is_deny_all(p) == 1) { return 0 - 1; }
+    var a = SandboxPolicy_allocator(p);
     var rules = SandboxPolicy_landlock_rules(p);
     if (rules == 0) {
-        rules = vec_new();
+        rules = kv_vec_new_a(a);
         SandboxPolicy_set_landlock_rules(p, rules);
     }
-    vec_push(rules, security_fs_rule_new(path, access));
+    kv_vec_push_a(a, rules, security_fs_rule_new_a(a, path, access));
     SandboxPolicy_set_landlock_rules_len(p, vec_len(rules));
     return 0;
 }
@@ -140,7 +157,7 @@ fn policy_landlock_deny_all(p) {
     if (p == 0) { return 0 - 1; }
     # A fresh list rather than the old one emptied: a caller holding the old
     # list, or another policy sharing it, keeps its rules.
-    SandboxPolicy_set_landlock_rules(p, vec_new());
+    SandboxPolicy_set_landlock_rules(p, kv_vec_new_a(SandboxPolicy_allocator(p)));
     SandboxPolicy_set_landlock_rules_len(p, 1);
     return 0;
 }
@@ -197,22 +214,23 @@ fn policy_network_allow_tcp(p, port, access) {
     if (p == 0) { return 0 - 1; }
     if (port < 0 || port > 65535) { return 0 - 1; }
     if ((access & (KAVACH_TCP_BIND | KAVACH_TCP_CONNECT)) == 0) { return 0 - 1; }
+    var a = SandboxPolicy_allocator(p);
     if ((access & KAVACH_TCP_BIND) != 0) {
         var b = SandboxPolicy_network_tcp_bind(p);
         if (b == 0) {
-            b = vec_new();
+            b = kv_vec_new_a(a);
             SandboxPolicy_set_network_tcp_bind(p, b);
         }
-        if (_policy_port_in(b, port) == 0) { vec_push(b, port); }
+        if (_policy_port_in(b, port) == 0) { kv_vec_push_a(a, b, port); }
         SandboxPolicy_set_network_tcp_bind_len(p, vec_len(b));
     }
     if ((access & KAVACH_TCP_CONNECT) != 0) {
         var c = SandboxPolicy_network_tcp_connect(p);
         if (c == 0) {
-            c = vec_new();
+            c = kv_vec_new_a(a);
             SandboxPolicy_set_network_tcp_connect(p, c);
         }
-        if (_policy_port_in(c, port) == 0) { vec_push(c, port); }
+        if (_policy_port_in(c, port) == 0) { kv_vec_push_a(a, c, port); }
         SandboxPolicy_set_network_tcp_connect_len(p, vec_len(c));
     }
     return 0;
@@ -276,7 +294,8 @@ fn policy_attest_allow(p, hex) {
     if (p == 0 || hex == 0) { return 0 - 1; }
     var n = strlen(hex);
     if (n != 64 && n != 96) { return 0 - 1; }
-    var m = alloc(n + 1);
+    var a = SandboxPolicy_allocator(p);
+    var m = kv_alloc_a(a, n + 1);
     var i = 0;
     while (i < n) {
         var c = load8(hex + i);
@@ -290,10 +309,10 @@ fn policy_attest_allow(p, hex) {
     store8(m + n, 0);
     var list = SandboxPolicy_attest_measurements(p);
     if (list == 0) {
-        list = vec_new();
+        list = kv_vec_new_a(a);
         SandboxPolicy_set_attest_measurements(p, list);
     }
-    vec_push(list, m);
+    kv_vec_push_a(a, list, m);
     return 0;
 }
 
@@ -302,7 +321,7 @@ fn policy_attest_allow(p, hex) {
 # that allows measurements and names no root fails every attestation.
 fn policy_attest_root(p, der, len) {
     if (p == 0 || der == 0 || len <= 0) { return 0 - 1; }
-    var copy = alloc(len);
+    var copy = kv_alloc_a(SandboxPolicy_allocator(p), len);
     memcpy(copy, der, len);
     SandboxPolicy_set_attest_root(p, copy);
     SandboxPolicy_set_attest_root_len(p, len);
@@ -333,7 +352,8 @@ fn policy_attest_allow_debug(p, on) {
 fn policy_attest_rtmr(p, index, hex) {
     if (p == 0 || hex == 0 || index < 0 || index > 3) { return 0 - 1; }
     if (strlen(hex) != 96) { return 0 - 1; }
-    var m = alloc(97);
+    var a = SandboxPolicy_allocator(p);
+    var m = kv_alloc_a(a, 97);
     var i = 0;
     while (i < 96) {
         var c = load8(hex + i);
@@ -345,16 +365,16 @@ fn policy_attest_rtmr(p, index, hex) {
     store8(m + 96, 0);
     var lists = SandboxPolicy_attest_rtmrs(p);
     if (lists == 0) {
-        lists = alloc(32);
+        lists = kv_alloc_a(a, 32);
         memset(lists, 0, 32);
         SandboxPolicy_set_attest_rtmrs(p, lists);
     }
     var list = load64(lists + index * 8);
     if (list == 0) {
-        list = vec_new();
+        list = kv_vec_new_a(a);
         store64(lists + index * 8, list);
     }
-    vec_push(list, m);
+    kv_vec_push_a(a, list, m);
     return 0;
 }
 

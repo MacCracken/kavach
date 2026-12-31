@@ -17,3 +17,6 @@ accepted — supersession is recorded via status updates, not rewrites.
 | [010](010-proc-and-sys-in-a-process-path-rootfs.md) | A caller's `/proc` and `/sys` in a process-path rootfs: runc's lists | Accepted | v3.14.7 |
 | [011](011-dev-pids-and-network-on-the-process-path.md) | `/dev`, other processes, capabilities and the network on the process path, and an OCI spawn through runc | Accepted | v3.14.8 |
 | [012](012-user-and-agent-ids.md) | User ids and agent ids: a userland identity surface, and how a capability check names the caller | Proposed | unassigned |
+| [013](013-an-allocator-in-the-config.md) | An allocator in the config, so that a run leaves nothing on the heap | Accepted | v3.14.11 |
+| [014](014-the-wasmtime-a-program-names.md) | The wasmtime a program names, and why kavach does not look in PATH | Accepted | v3.14.11 |
+| [015](015-the-wasm-profile-and-windows.md) | The `[lib.wasm]` profile, and what holds a module on Windows | Accepted | v3.14.11 |

@@ -32,7 +32,10 @@ fn cstr_index_of(haystack, needle) {
 
 # Extract up to 20 bytes on each side of the match, from the ORIGINAL
 # (case-preserved) text. Returns a heap copy (null-terminated).
-fn code_extract_evidence(text, lower, pattern) {
+fn code_extract_evidence(text, lower, pattern) { return code_extract_evidence_a(0, text, lower, pattern); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn code_extract_evidence_a(a, text, lower, pattern) {
     var pos = cstr_index_of(lower, pattern);
     if (pos < 0) { return 0; }
     var plen = strlen(pattern);
@@ -42,21 +45,22 @@ fn code_extract_evidence(text, lower, pattern) {
     var end = pos + plen + 20;
     if (end > tlen) { end = tlen; }
     var n = end - start;
-    var buf = alloc(n + 1);
+    var buf = kv_alloc_a(a, n + 1);
     memcpy(buf, text + start, n);
     store8(buf + n, 0);
     return buf;
 }
 
 fn code_emit(text, lower, result, severity, category, name, matched) {
-    var msg_buf = alloc(strlen(name) + 10);
+    var a = ScanResult_allocator(result);
+    var msg_buf = kv_alloc_a(a, strlen(name) + 10);
     var offset = 0;
     memcpy(msg_buf, name, strlen(name));
     offset = strlen(name);
     memcpy(msg_buf + offset, " detected", 9);
     store8(msg_buf + offset + 9, 0);
-    scan_result_push(result, finding_new("code", severity, category,
-        msg_buf, code_extract_evidence(text, lower, matched)));
+    scan_result_push(result, finding_new_a(a, "code", severity, category,
+        msg_buf, code_extract_evidence_a(a, text, lower, matched)));
     return 1;
 }
 
@@ -66,14 +70,17 @@ fn code_emit(text, lower, result, severity, category, name, matched) {
 # position, so the snippet is taken from the actual match (not the first
 # occurrence of a stand-in pattern) and a multi-MiB artifact isn't re-walked
 # per finding.
-fn code_extract_evidence_at(text, start, len) {
+fn code_extract_evidence_at(text, start, len) { return code_extract_evidence_at_a(0, text, start, len); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn code_extract_evidence_at_a(a, text, start, len) {
     var tlen = strlen(text);
     var s = start - 20;
     if (s < 0) { s = 0; }
     var e = start + len + 20;
     if (e > tlen) { e = tlen; }
     var n = e - s;
-    var buf = alloc(n + 1);
+    var buf = kv_alloc_a(a, n + 1);
     memcpy(buf, text + s, n);
     store8(buf + n, 0);
     return buf;
@@ -82,14 +89,15 @@ fn code_extract_evidence_at(text, start, len) {
 # As code_emit, but for callers that already know the match position+length
 # (e.g. the structural PII matchers) — avoids the stand-in-pattern re-scan.
 fn code_emit_at(text, result, severity, category, name, start, len) {
-    var msg_buf = alloc(strlen(name) + 10);
+    var a = ScanResult_allocator(result);
+    var msg_buf = kv_alloc_a(a, strlen(name) + 10);
     var offset = 0;
     memcpy(msg_buf, name, strlen(name));
     offset = strlen(name);
     memcpy(msg_buf + offset, " detected", 9);
     store8(msg_buf + offset + 9, 0);
-    scan_result_push(result, finding_new("code", severity, category,
-        msg_buf, code_extract_evidence_at(text, start, len)));
+    scan_result_push(result, finding_new_a(a, "code", severity, category,
+        msg_buf, code_extract_evidence_at_a(a, text, start, len)));
     return 1;
 }
 
@@ -819,15 +827,16 @@ fn _cg_hardcoded_key(text, lower, result, hits) {
 # ---- main scan -----------------------------------------------------------
 
 fn code_scan(text, result) {
+    var a = ScanResult_allocator(result);
     var n = strlen(text);
-    var lower = alloc(n + 1);
+    var lower = kv_alloc_a(a, n + 1);
     str_to_lower_into(text, lower);
 
     # Single Aho-Corasick pass over the lowered text replaces the ~109
     # per-pattern re-scans the groups below used to do. Results go into this
     # scan's hit table, which the groups read via _cg_hit().
     var ac = _cg_automaton();
-    var hits = ac_hits_new(ac);
+    var hits = ac_hits_new_a(a, ac);
     ac_search(ac, lower, n, hits);
 
     _cg_shell_exec(text, lower, result, hits);

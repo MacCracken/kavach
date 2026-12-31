@@ -12,6 +12,15 @@ classification, credential proxy, HMAC-SHA256 audit chain — all in pure Cyrius
 
 ## Status
 
+**v3.14.11 — a wasmtime of the program's own, runs that leave no memory behind, and modules on Windows.** `wasm_binary_set`
+names the one `wasmtime` a program's modules run on, checked once and held open, so that is what runs. An allocator in the config
+(`config_allocator`) is where a run takes its memory from: after 1,000 runs nothing stays on the heap, where each left 1.4 kB
+through `wasm_exec` and 2.7 kB through `sandbox_exec`. And `dist/kavach-wasm.cyr`, from the new `[lib.wasm]` profile, holds what
+running a module needs and compiles for Windows too. There wasmtime is the whole boundary, a policy asking for more is refused, and
+no real `wasmtime.exe` has been tried yet ([ADR-015](docs/adr/015-the-wasm-profile-and-windows.md),
+[guide](docs/guides/wasm-modules.md)). **2491** assertions green on x86-64, **1982** on
+aarch64 under qemu, and **139** of the profile's own under wine.
+
 **v3.14.10 — cyrius 6.7.24, TDX quote v5, tables that outlive an allocation scope, and a fork beside other threads.** The new
 toolchain's sigil reads Intel's TDX layout, so kavach's workaround for it is gone, and quote v5: a TD 1.5's quote has to clear
 Intel's collateral with both TCBs it names, the one at launch and the one the platform runs now. The tables kavach builds once
@@ -388,9 +397,13 @@ cyrius deps
 cyrius build src/main.cyr build/kavach
 ./build/kavach
 
-# Run the test suite (2445 assertions; run from the repository root,
+# Run the test suite (2491 assertions; run from the repository root,
 # since the real-Intel attestation vectors are read from tests/data/).
 cyrius test tests/kavach.tcyr
+
+# And the wasm profile's own, for Linux and, with wine, for Windows.
+cyrius test tests/wasm_profile.tcyr
+cyrius test --win tests/wasm_profile.tcyr
 
 # Run the bench harness (33 benches).
 cyrius bench tests/kavach.bcyr
@@ -423,7 +436,7 @@ consumer's `cyrius.cyml`:
 [deps.kavach]
 git     = "https://github.com/MacCracken/kavach.git"
 path    = "../kavach"          # local sibling checkout (optional)
-tag     = "3.14.10"
+tag     = "3.14.11"
 modules = ["dist/kavach.cyr"]
 
 # OPTIONAL since 3.13.3 (cyrius 6.6.20): dist/kavach.deps is now the
@@ -469,9 +482,13 @@ fn app() {
 }
 ```
 
+A program that only runs WASM modules takes `modules = ["dist/kavach-wasm.cyr"]` instead
+(v3.14.11): the policy, the config and `wasm_exec`, less than half the source, with no
+sigil and no TLS, for Linux and Windows. See [Running WASM modules](docs/guides/wasm-modules.md).
+
 The bundle excludes the program surface (`main()`, the demo, the top-level
 `syscall(SYS_EXIT)`) that lives in `src/main.cyr`. Maintainers regenerate
-the bundles after any `[lib]` or `[lib.confine]` module change with
+the bundles after any `[lib]`, `[lib.confine]` or `[lib.wasm]` module change with
 **`cyrius distlib --all`** (the standard first-party dist flow, same as
 sigil/patra/bhumi); CI gates their freshness. See
 [ADR-006](docs/adr/006-library-surface-and-bundle-generation.md).
@@ -559,7 +576,7 @@ fn app() {
 | Noop | 0 | minimal | **registered** (testing only) |
 | Process | 50 | standard | **registered** (fork+exec+capture + guard precheck) |
 | OCI | 55 | standard | **registered** (`runc`/`crun` shell-out via shared OCI spec) |
-| WASM | 65 | standard | **registered** (`wasmtime` CLI with fuel + memory + preopens) |
+| WASM | 65 | standard | **registered** (`wasmtime` CLI with fuel + memory + preopens; on Windows too since v3.14.11, from `dist/kavach-wasm.cyr`) |
 | gVisor | 70 | hardened | **registered** (OCI bundle + `runsc --log … run` + auto-cleanup; runsc's own failure is a diagnostic since v3.14.2) |
 | SGX | 80 | hardened | **registered** (`gramine-sgx` + a manifest template it never renders or signs, so no enclave starts yet; quotes are verified since v3.13.0, against Intel's collateral since v3.14.2) |
 | SEV | 82 | hardened | **registered** (`qemu-system-x86_64` with SEV-SNP object) |
@@ -622,7 +639,7 @@ Separate paths:
 ## Docs
 
 - [Architecture overview](docs/architecture/overview.md) — module map, data flow, extension pattern
-- [Guides](docs/guides/) — getting started, composite backends, threat tracking
+- [Guides](docs/guides/) — getting started, composite backends, threat tracking, WASM modules
 - [Worked examples](docs/examples/) — four progressive walkthroughs
 - [Benchmarks — Rust v2.0 vs Cyrius v3.0](benchmarks-rust-v-cyrius.md) — honest per-op comparison (frozen at the v3.0 cutover)
 - [Doc Health](docs/doc-health.md) — currency ledger for the prose docs

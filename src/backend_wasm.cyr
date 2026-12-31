@@ -8,6 +8,148 @@
 #
 # Deferred: WAT inline modules, custom linker hooks. Both require embedding
 # a real WASM runtime — v3.0 or whenever mabda/yukti exposes one.
+#
+# On Windows too since 3.14.11, from the bundle `[lib.wasm]` makes (`dist/kavach-wasm.cyr`),
+# which holds this backend and what it stands on. ⛔ THERE WASMTIME IS THE WHOLE BOUNDARY:
+# no landlock, seccomp or capability bound holds the wasmtime process, so a policy that asks
+# for one is refused. src/win_capture.cyr says what does hold it, and ADR-015 why.
+
+# The lock of a wasmtime that is named. Included here so the sidecars list it.
+include "lib/sync.cyr"
+
+# ---- the wasmtime a program names (3.14.11) --------------------------------
+#
+# kiran filed it: a game brings its own wasmtime in its folder, and kavach looked for one
+# in three fixed places. `_wasm_set` and the path are in backend.cyr, which asks whether
+# there is one. What `wasm_binary_set` opened to check it stays open here: on Linux an fd,
+# and on Windows a handle, which lets nobody write to the file or move it meanwhile.
+var _wasm_set_lock = 0;
+var _wasm_set_fd = 0 - 1;
+# The file it is, as `_wasm_binary_take` finds it again: a consumer that closes every
+# descriptor it does not know, as one becoming a daemon does, leaves the number to
+# whatever is opened next.
+var _wasm_set_dev = 0;
+var _wasm_set_ino = 0;
+var KAVACH_F_DUPFD_CLOEXEC = 1030;            # fcntl(2); the stdlib does not name it
+
+# Name the wasmtime that every module of this program runs on, by its absolute path: this
+# one, and no other. Returns 0, or -1 when it cannot be used, and then the program has
+# none, rather than the system's in its place, until a call succeeds. 0 for `path` takes
+# the name back, and kavach looks for one again (`_wasm_binary_path`).
+#
+# It is checked once, here, as `kv_exec_pin` checks every binary: a regular file with an
+# execute bit, or on Windows a file that begins as a program does. The file itself is kept
+# open, and each run execs that, so whatever is at the path later, by an update or by
+# anybody's doing, what runs is what was checked. `path` is copied.
+#
+# Call it before the first run, as `kavach_init`. Not checked: who may write to the file or
+# to its folder, which is for whoever installed it there to know, nor its version.
+#
+# ⚠ A policy with landlock names the file to the kernel by its path, so there a run after
+# the path has got another file fails closed (127).
+#[must_use]
+fn wasm_binary_set(path): i64 {
+    mutex_lock(&_wasm_set_lock);
+    var r = _wasm_binary_set_locked(path);
+    mutex_unlock(&_wasm_set_lock);
+    return r;
+}
+
+fn _wasm_binary_set_locked(path): i64 {
+    _wasm_set = 0 - 1;
+    #ifdef CYRIUS_TARGET_LINUX
+    if (_wasm_set_fd >= 0) {
+        if (_wasm_set_is_ours() == 1) { sys_close(_wasm_set_fd); }
+        _wasm_set_fd = 0 - 1;
+    }
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    if (_wasm_set_fd >= 0) { sys_close(_wasm_set_fd); }
+    _wasm_set_fd = 0 - 1;
+    #endif
+    if (path == 0) {
+        _wasm_set = 0;
+        return 0;
+    }
+    #ifdef CYRIUS_TARGET_LINUX
+    var n = strlen(path);
+    if (load8(path) != 47 || n >= _WASM_PATH_MAX) { return 0 - 1; }
+    var fd = kv_exec_pin(path);
+    if (fd < 0) { return 0 - 1; }
+    # SAFETY: `st` is 144 bytes, no smaller than struct stat on x86-64 (144) or aarch64
+    # (128), and both lead with st_dev and st_ino (`KV_STAT_DEV`, util.cyr).
+    var st[144];
+    if (sys_fstat(fd, &st) < 0) {
+        sys_close(fd);
+        return 0 - 1;
+    }
+    _wasm_set_fd = fd;
+    _wasm_set_dev = load64(&st + KV_STAT_DEV);
+    _wasm_set_ino = load64(&st + KV_STAT_INO);
+    memcpy(&_WASM_SET_PATH, path, n + 1);
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    var h = kv_win_pin_program(path, &_WASM_SET_PATH, _WASM_PATH_MAX);
+    if (h < 0) { return 0 - 1; }
+    _wasm_set_fd = h;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0 - 1;                               # no backend here can run one
+    #endif
+    atomic_fence();
+    _wasm_set = 1;
+    return 0;
+}
+
+# 1 when `_wasm_set_fd` is still the file `wasm_binary_set` opened.
+fn _wasm_set_is_ours(): i64 {
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0;
+    #endif
+    #ifdef CYRIUS_TARGET_LINUX
+    # SAFETY: as in `_wasm_binary_set_locked`.
+    var st[144];
+    if (sys_fstat(_wasm_set_fd, &st) < 0) { return 0; }
+    if (load64(&st + KV_STAT_DEV) != _wasm_set_dev) { return 0; }
+    if (load64(&st + KV_STAT_INO) != _wasm_set_ino) { return 0; }
+    return 1;
+    #endif
+}
+
+# The named wasmtime for one run, as a descriptor of the run's own to exec and close; or
+# KV_EXEC_BY_PATH when nobody has named one, and the run pins the path it found; or
+# KV_EXEC_REFUSED when the one that was named cannot be had any more.
+#
+# Another descriptor of the same open file, so a `wasm_binary_set` on another thread
+# cannot close it under the run.
+fn _wasm_binary_take(): i64 {
+    if (_wasm_set == 0) { return KV_EXEC_BY_PATH; }
+    #ifndef CYRIUS_TARGET_LINUX
+    if (_wasm_set == 1) { return KV_EXEC_BY_PATH; }   # Windows: the held handle keeps the path's file
+    return KV_EXEC_REFUSED;
+    #endif
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = KV_EXEC_REFUSED;
+    mutex_lock(&_wasm_set_lock);
+    if (_wasm_set == 1 && _wasm_set_is_ours() == 1) {
+        fd = sys_fcntl(_wasm_set_fd, KAVACH_F_DUPFD_CLOEXEC, 3);
+        if (fd < 0) { fd = KV_EXEC_REFUSED; }
+    }
+    mutex_unlock(&_wasm_set_lock);
+    return fd;
+    #endif
+}
+
+# Why there is no wasmtime, for the caller to read.
+fn _wasm_missing() {
+    if (_wasm_set != 0) { return "the wasmtime named with wasm_binary_set cannot be used"; }
+    #ifdef CYRIUS_TARGET_WIN
+    return "no wasmtime: on Windows a program names the one it brings, with wasm_binary_set";
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    return "no wasmtime in /usr/local/bin, /usr/bin or $HOME/.cargo/bin; wasm_binary_set names another";
+    #endif
+}
 
 # The guest memory ceiling applied when the policy names none, in MiB.
 #
@@ -61,10 +203,10 @@ fn _wasm_policy_has_landlock(policy) {
 # Append `--dir <path>`, or return -1 for a path `--dir` would misread:
 # wasmtime splits its value at `::` into a host and a guest path, so
 # `/srv/a::/etc` preopens the host's `/srv/a`, and names it `/etc`.
-fn _wasm_push_dir(args, path) {
+fn _wasm_push_dir(a, args, path) {
     if (cstr_contains(path, "::") == 1) { return 0 - 1; }
-    vec_push(args, "--dir");
-    vec_push(args, path);
+    kv_vec_push_a(a, args, "--dir");
+    kv_vec_push_a(a, args, path);
     return 0;
 }
 
@@ -72,10 +214,10 @@ fn _wasm_push_dir(args, path) {
 # a symlink as `--dir` and landlock do. 0 on agnos, where this backend cannot
 # run a guest.
 fn _wasm_names_a_file(path) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var fd = file_open(path, 0x200000 | O_CLOEXEC, 0);    # O_PATH; the stdlib names none
     if (fd < 0) { return 0; }
     # SAFETY: `st` is 144 bytes, no smaller than struct stat on x86-64 (144) or
@@ -114,6 +256,7 @@ fn _wasm_names_a_file(path) {
 # count, which stopped being so at 3.11.3. A deny-all policy's guest got the
 # workdir, and a policy naming paths gave its guest the workdir and not them.
 fn _wasm_append_preopens(args, sandbox) {
+    var a = _sandbox_allocator(sandbox);
     var cfg = Sandbox_config(sandbox);
     var policy = SandboxConfig_policy(cfg);
     if (_wasm_policy_has_landlock(policy) == 1) {
@@ -124,7 +267,7 @@ fn _wasm_append_preopens(args, sandbox) {
         while (i < n) {
             var path = security_fs_rule_path(vec_get(rules, i));
             if (_wasm_names_a_file(path) == 0) {
-                if (_wasm_push_dir(args, path) != 0) { return 0 - 1; }
+                if (_wasm_push_dir(a, args, path) != 0) { return 0 - 1; }
             }
             i = i + 1;
         }
@@ -132,7 +275,7 @@ fn _wasm_append_preopens(args, sandbox) {
     }
     var wd = SandboxConfig_workdir(cfg);
     if (wd != 0) {
-        if (strlen(wd) > 0) { return _wasm_push_dir(args, wd); }
+        if (strlen(wd) > 0) { return _wasm_push_dir(a, args, wd); }
     }
     return 0;
 }
@@ -148,8 +291,10 @@ fn _wasm_append_preopens(args, sandbox) {
 # rule, so only wasmtime's own paths remain, and the guest has no preopen to
 # reach them. The binary and the module are files, each granted alone: until a
 # rule naming a file could be applied, this named their directories.
-fn _wasm_host_policy(policy, wasmtime, module) {
-    var host = policy_new();
+fn _wasm_host_policy(policy, wasmtime, module) { return _wasm_host_policy_a(0, policy, wasmtime, module); }
+
+fn _wasm_host_policy_a(a, policy, wasmtime, module) {
+    var host = policy_new_a(a);
     # The policy's landlock scopes (3.13.2) hold wasmtime too.
     SandboxPolicy_set_landlock_abstract_unix(host, SandboxPolicy_landlock_abstract_unix(policy));
     SandboxPolicy_set_landlock_signal(host, SandboxPolicy_landlock_signal(policy));
@@ -179,10 +324,12 @@ fn _wasm_host_policy(policy, wasmtime, module) {
 # boundary; this holds wasmtime itself to the filter's deny list. Measured
 # before it was wired: wasmtime runs under the exec filter, its guest reading a
 # preopened directory.
-fn _wasm_seccomp_info(policy) {
+fn _wasm_seccomp_info(policy) { return _wasm_seccomp_info_a(0, policy); }
+
+fn _wasm_seccomp_info_a(a, policy) {
     if (policy == 0) { return 0; }
     if (SandboxPolicy_seccomp_enabled(policy) != 1) { return 0; }
-    var st, sv = security_create_exec_seccomp_filter();
+    var st, sv = security_create_exec_seccomp_filter_a(a);
     if (is_ok(st) == 0) { return 0 - 1; }
     return result_unwrap(st, sv);
 }
@@ -193,18 +340,18 @@ fn _wasm_seccomp_info(policy) {
 # ⚠ Both limits must be a SINGLE argv element of the form `-Wkey=value` or the
 # pair `-W` `key=value` — wasmtime's option groups do not accept
 # `-W key value`. This helper emits the pair form.
-fn _wasm_push_w_opt(args, key, value) {
+fn _wasm_push_w_opt(a, args, key, value) {
     var buf[64];
     var klen = strlen(key);
     memcpy(&buf, key, klen);
     store8(&buf + klen, 61);
     var vlen = fmt_int_buf(value, &buf + klen + 1);
     var total = klen + 1 + vlen;
-    var out = alloc(total + 1);
+    var out = kv_alloc_a(a, total + 1);
     memcpy(out, &buf, total);
     store8(out + total, 0);
-    vec_push(args, "-W");
-    vec_push(args, out);
+    kv_vec_push_a(a, args, "-W");
+    kv_vec_push_a(a, args, out);
     return 0;
 }
 
@@ -228,37 +375,41 @@ fn _wasm_push_w_opt(args, key, value) {
 # until then a guest was bounded in memory and fuel alone, and a failed grow
 # returned -1. `cfg` may be 0, which is every default.
 fn _wasm_append_limits(args, policy, fuel, cfg) {
+    var a = 0;
+    if (cfg != 0) { a = SandboxConfig_allocator(cfg); }
     # Always emitted — see `WASM_DEFAULT_MEMORY_LIMIT_MB` for why a missing
     # policy limit must not mean "unbounded".
-    _wasm_push_w_opt(args, "max-memory-size",
+    _wasm_push_w_opt(a, args, "max-memory-size",
       _wasm_effective_memory_mb(policy) * 1048576);
 
     if (fuel > 0) {
-        _wasm_push_w_opt(args, "fuel", fuel);
+        _wasm_push_w_opt(a, args, "fuel", fuel);
     }
     var grow_returns = 0;
     if (cfg != 0) {
-        _wasm_push_w_limit(args, "max-instances", SandboxConfig_wasm_max_instances(cfg));
-        _wasm_push_w_limit(args, "max-tables", SandboxConfig_wasm_max_tables(cfg));
-        _wasm_push_w_limit(args, "max-table-elements", SandboxConfig_wasm_max_table_elements(cfg));
-        _wasm_push_w_limit(args, "max-memories", SandboxConfig_wasm_max_memories(cfg));
+        _wasm_push_w_limit(a, args, "max-instances", SandboxConfig_wasm_max_instances(cfg));
+        _wasm_push_w_limit(a, args, "max-tables", SandboxConfig_wasm_max_tables(cfg));
+        _wasm_push_w_limit(a, args, "max-table-elements", SandboxConfig_wasm_max_table_elements(cfg));
+        _wasm_push_w_limit(a, args, "max-memories", SandboxConfig_wasm_max_memories(cfg));
         grow_returns = SandboxConfig_wasm_grow_returns_failure(cfg);
     }
     if (grow_returns == 0) {
-        vec_push(args, "-W");
-        vec_push(args, "trap-on-grow-failure=y");
+        kv_vec_push_a(a, args, "-W");
+        kv_vec_push_a(a, args, "trap-on-grow-failure=y");
     }
     return 0;
 }
 
 # `_wasm_push_w_opt` for a store limit the config may leave at wasmtime's default.
-fn _wasm_push_w_limit(args, key, value) {
-    if (value > 0) { _wasm_push_w_opt(args, key, value); }
+fn _wasm_push_w_limit(a, args, key, value) {
+    if (value > 0) { _wasm_push_w_opt(a, args, key, value); }
     return 0;
 }
 
 # Trim leading/trailing ASCII whitespace. Returns allocated cstr.
-fn _wasm_trim(s) {
+fn _wasm_trim(s) { return _wasm_trim_a(0, s); }
+
+fn _wasm_trim_a(a, s) {
     var n = strlen(s);
     var start = 0;
     while (start < n) {
@@ -273,70 +424,97 @@ fn _wasm_trim(s) {
         end = end - 1;
     }
     var len = end - start;
-    var out = alloc(len + 1);
+    var out = kv_alloc_a(a, len + 1);
     memcpy(out, s + start, len);
     store8(out + len, 0);
     return out;
 }
 
+# Why Windows cannot run a module as `cfg` asks, or 0. kavach refuses what it cannot apply:
+# a policy naming seccomp, a landlock rule, scope or port there has nothing to hold it, and
+# a guest that ran without would look held.
+#ifdef CYRIUS_TARGET_WIN
+fn _wasm_windows_refusal(cfg, policy) {
+    if (policy_wants_confinement(policy) == 1) {
+        return "seccomp and landlock do not exist on Windows: name a policy that asks for neither, as policy_minimal()";
+    }
+    if (_config_payload_stdin(cfg) == 0) {
+        return "a module cannot have kavach's own stdin on Windows: name its bytes with config_stdin";
+    }
+    return 0;
+}
+#endif
+
 fn wasm_exec(sandbox, command) {
     var start_ns = mono_now_ns();
+    var a = _sandbox_allocator(sandbox);
     var wasmtime = _wasm_binary_path();
-    if (wasmtime == 0) {
-        return backend_error_result("wasmtime not found in PATH");
-    }
+    if (wasmtime == 0) { return backend_error_result_a(a, _wasm_missing()); }
 
     # The command is expected to be a .wasm file path.
-    var wasm_path = _wasm_trim(command);
+    var wasm_path = _wasm_trim_a(a, command);
     if (strlen(wasm_path) == 0) {
-        return backend_error_result("WASM backend requires a .wasm file path as the command");
+        return backend_error_result_a(a, "WASM backend requires a .wasm file path as the command");
     }
     if (kavach_path_exists(wasm_path) == 0) {
-        return backend_error_result("WASM module file not found");
+        return backend_error_result_a(a, "WASM module file not found");
     }
 
     # Runtime-guard precheck is still useful — a .wasm path containing
     # shell metacharacters (e.g., "/tmp/foo.wasm; cat /etc/shadow") would
     # only be sent as a literal argv element, but the sandbox caller still
     # deserves the warning.
-    var guard_cfg = runtime_guard_config_default();
-    var violations = check_command(command, guard_cfg);
+    var guard_cfg = runtime_guard_config_default_a(a);
+    var violations = check_command_a(a, command, guard_cfg);
     if (vec_len(violations) > 0) {
-        return backend_guard_result(violations);
+        return backend_guard_result_a(a, violations);
     }
 
     var cfg = Sandbox_config(sandbox);
     var policy = SandboxConfig_policy(cfg);
     var timeout = SandboxConfig_timeout_ms(cfg);
+    #ifdef CYRIUS_TARGET_WIN
+    var refused = _wasm_windows_refusal(cfg, policy);
+    if (refused != 0) { return backend_error_result_a(a, refused); }
+    #endif
 
     # A policy with landlock confines wasmtime itself (`_wasm_host_policy`), and
     # one with seccomp runs it under the exec filter (`_wasm_seccomp_info`).
     var confined = _wasm_policy_has_landlock(policy);
-    var sec = _wasm_seccomp_info(policy);
+    var sec = _wasm_seccomp_info_a(a, policy);
     if (sec < 0) {
-        return backend_error_result("seccomp requested but the filter could not be built");
+        return backend_error_result_a(a, "seccomp requested but the filter could not be built");
     }
     var run_policy = policy;
-    if (confined == 1) { run_policy = _wasm_host_policy(policy, wasmtime, wasm_path); }
+    if (confined == 1) { run_policy = _wasm_host_policy_a(a, policy, wasmtime, wasm_path); }
 
-    var args = vec_new();
-    vec_push(args, wasmtime);
-    vec_push(args, "run");
+    var args = kv_vec_new_a(a);
+    kv_vec_push_a(a, args, wasmtime);
+    kv_vec_push_a(a, args, "run");
     # Confined, wasmtime cannot reach its module cache: it looks up the cache's
     # config under the user's home, and stops with "config file not specified
     # and failed to get the default" (wasmtime 49). So a confined run compiles
-    # the module afresh.
-    if (confined == 1) {
-        vec_push(args, "-C");
-        vec_push(args, "cache=n");
+    # the module afresh. On Windows every run does, and leaves nothing in the user's profile.
+    var uncached = confined;
+    #ifdef CYRIUS_TARGET_WIN
+    uncached = 1;
+    #endif
+    if (uncached == 1) {
+        kv_vec_push_a(a, args, "-C");
+        kv_vec_push_a(a, args, "cache=n");
     }
     _wasm_append_limits(args, policy, _wasm_effective_fuel(cfg, timeout), cfg);
     if (_wasm_append_preopens(args, sandbox) != 0) {
-        return backend_error_result("WASM backend cannot preopen a path containing \"::\"");
+        return backend_error_result_a(a, "WASM backend cannot preopen a path containing \"::\"");
     }
     # `--` separator guards against .wasm paths starting with '-'.
-    vec_push(args, "--");
-    vec_push(args, wasm_path);
+    kv_vec_push_a(a, args, "--");
+    kv_vec_push_a(a, args, wasm_path);
+
+    # The wasmtime the program named, if it did (`wasm_binary_set`): taken last, so that no
+    # return before this has a descriptor to give back.
+    var pin = _wasm_binary_take();
+    if (pin == KV_EXEC_REFUSED) { return backend_error_result_a(a, _wasm_missing()); }
 
     var out_cap = 1048576;
     var out_buf = backend_capture_buf(out_cap);
@@ -370,9 +548,16 @@ fn wasm_exec(sandbox, command) {
     # 0. Through 3.13.0 no policy confined wasmtime, and through 3.13.1 only
     # landlock rules did: seccomp and the scopes were not applied (3.13.2).
     var do_confine = policy_wants_confinement(policy);
-    var c = confine_capture_new(args, run_policy, 0, 0, sec, out_buf, out_cap, 0,
+    var c = confine_capture_new_a(a, args, run_policy, 0, 0, sec, out_buf, out_cap, 0,
       timeout, do_confine, _config_payload_stdin(cfg), _config_payload_stdin_len(cfg), 0, 0);
+    ConfineCapture_set_pin(c, pin);
+    #ifdef CYRIUS_TARGET_WIN
+    kv_win_capture_run(c);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
     confine_capture_run(c);
+    if (pin >= 0) { sys_close(pin); }
+    #endif
     var end_ns = mono_now_ns();
 
     # 3.14.8: the guest's exit status, deadline flag and stderr are this capture's.

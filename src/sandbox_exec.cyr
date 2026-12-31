@@ -34,7 +34,9 @@ fn sandbox_exec_set_audit_chain(c) { _global_audit_chain = c; return 0; }
 
 # The process's most recent scan and assessment. ⚠ With execs on two threads
 # these are either one's (3.14.8): a caller with threads reads its sandbox's,
-# `sandbox_last_scan_result` and `sandbox_last_assessment`.
+# `sandbox_last_scan_result` and `sandbox_last_assessment`. ⚠ 0 after an exec whose
+# config names an allocator (3.14.11): they are in that allocator's memory, and these two
+# would go on pointing there once it was reset.
 fn sandbox_exec_last_scan_result() { return _last_scan_result; }
 fn sandbox_exec_last_assessment() { return _last_assessment; }
 
@@ -106,7 +108,7 @@ fn sandbox_exec_set_attest_nonce(nonce, len) {
 # `sandbox`, and on the process-wide pair, which the caller holds `_attest_exec_lock`
 # for.
 fn _attest_take_nonce(sandbox) {
-    var n = alloc(ATTEST_NONCE_MAX);
+    var n = kv_alloc_a(_sandbox_allocator(sandbox), ATTEST_NONCE_MAX);
     if (n == 0) { return 0; }
     mutex_lock(&_attest_next_nonce_lock);
     var len = _attest_next_nonce_len;
@@ -145,9 +147,15 @@ fn _ensure_default_ext_policy() {
 
 # ---- Audit payload builders ----------------------------------------------
 
-fn _audit_record_if(chain, event_type, payload) {
-    if (chain != 0) { audit_chain_record(chain, event_type, payload); }
+fn _audit_record_if(a, chain, event_type, payload) {
+    if (chain != 0) { audit_chain_record_a(a, chain, event_type, payload); }
     return 0;
+}
+
+# `p`, or 0 when it is in memory of the caller's allocator `a`, for what outlives the run.
+fn _kv_unless_scoped(a, p) {
+    if (a != 0) { return 0; }
+    return p;
 }
 
 # ---- Main entry -----------------------------------------------------------
@@ -171,7 +179,7 @@ fn _kv_backend_reads_argv(backend) {
 # refuses is refused here too. A backend that takes a command line refuses an
 # element the join would change, rather than flatten it.
 fn sandbox_exec_argv(sandbox, argv) {
-    var command = _kv_argv_command(argv);
+    var command = _kv_argv_command_a(_sandbox_allocator(sandbox), argv);
     if (command == 0) {
         kavach_err_print(KAVACH_ERR_EXEC_FAILED, "argv needs a program with no space or tab in it");
         return 0;
@@ -211,8 +219,9 @@ fn sandbox_exec(sandbox, command) {
 
     var policy = _ensure_default_ext_policy();
     var audit = _global_audit_chain;
+    var a = _sandbox_allocator(sandbox);
 
-    _audit_record_if(audit, "exec_begin", command);
+    _audit_record_if(a, audit, "exec_begin", command);
 
     # Attestation is decided before anything runs. A policy that requires it
     # runs only on a backend that can produce a quote, with a nonce for the
@@ -230,7 +239,7 @@ fn sandbox_exec(sandbox, command) {
         var bid = SandboxConfig_backend(cfg);
         if (kavach_attest_backend_supported(bid) == 0) {
             kavach_err_print(KAVACH_ERR_POLICY_VIOLATION, "attestation required; this backend cannot attest");
-            _audit_record_if(audit, "exec_error", "attestation required; backend cannot attest");
+            _audit_record_if(a, audit, "exec_error", "attestation required; backend cannot attest");
             return 0;
         }
         lock = kavach_lock_cell(&_attest_exec_lock);
@@ -239,7 +248,7 @@ fn sandbox_exec(sandbox, command) {
             backend_attest_reset(0, 0);
             mutex_unlock(lock);
             kavach_err_print(KAVACH_ERR_POLICY_VIOLATION, "attestation required; no nonce");
-            _audit_record_if(audit, "exec_error", "attestation required; no nonce");
+            _audit_record_if(a, audit, "exec_error", "attestation required; no nonce");
             return 0;
         }
     }
@@ -270,7 +279,7 @@ fn sandbox_exec(sandbox, command) {
     }
     _attest_clear(sandbox);
     if (result == 0) {
-        _audit_record_if(audit, "exec_error", "backend dispatch failed");
+        _audit_record_if(a, audit, "exec_error", "backend dispatch failed");
         return 0;
     }
 
@@ -286,7 +295,7 @@ fn sandbox_exec(sandbox, command) {
     if (exec_result_is_diagnostic(result) == 1) {
         _last_scan_result = 0;
         _last_assessment = 0;
-        _audit_record_if(audit, "exec_complete", "diagnostic");
+        _audit_record_if(a, audit, "exec_complete", "diagnostic");
         return result;
     }
 
@@ -301,7 +310,7 @@ fn sandbox_exec(sandbox, command) {
           nonce, nonce_len, now);
         _last_attestation = ar;
         Sandbox_set_last_attestation(sandbox, ar);
-        _audit_record_if(audit, "attestation", attestation_trust_name(AttestationResult_trust(ar)));
+        _audit_record_if(a, audit, "attestation", attestation_trust_name(AttestationResult_trust(ar)));
         if (kavach_attest_passes(ar, sp) == 0) {
             kavach_err_print(KAVACH_ERR_POLICY_VIOLATION, AttestationResult_details(ar));
             return 0;
@@ -309,13 +318,13 @@ fn sandbox_exec(sandbox, command) {
     }
 
     # 3. Externalization gate
-    var scan = gate_apply(result, policy);
-    _last_scan_result = scan;
+    var scan = gate_apply_a(a, result, policy);
+    _last_scan_result = _kv_unless_scoped(a, scan);
     Sandbox_set_last_scan(sandbox, scan);
 
     # 4. Threat classification
-    var assessment = classify_threat(ScanResult_findings(scan));
-    _last_assessment = assessment;
+    var assessment = classify_threat_a(a, ScanResult_findings(scan));
+    _last_assessment = _kv_unless_scoped(a, assessment);
     Sandbox_set_last_assessment(sandbox, assessment);
 
     var verdict = ScanResult_verdict(scan);
@@ -323,7 +332,7 @@ fn sandbox_exec(sandbox, command) {
     # 5. Audit record — one entry per exec with verdict payload
     if (audit != 0) {
         var vname = verdict_name(verdict);
-        audit_chain_record(audit, "exec_complete", vname);
+        audit_chain_record_a(a, audit, "exec_complete", vname);
     }
 
     if (verdict == ScanVerdict.BLOCK) {

@@ -1,0 +1,457 @@
+# kavach — a program run on Windows, its input and both outputs caught (3.14.11)
+#
+# What `confine_capture_run` is on Linux, for the WASM backend on Windows. A module of
+# `[lib.wasm]` alone, and nothing on any other target.
+#
+# ⛔ WHAT THIS HOLDS AND WHAT IT DOES NOT. The program runs as the user who runs kavach, on
+# the user's files and network. There is no landlock, no seccomp filter, no namespace, no
+# capability bound and no memory limit from here: for a WASM guest wasmtime is the whole
+# boundary, and a fault in wasmtime is a fault in the sandbox. `wasm_exec` refuses a policy
+# that asks for more. What a run does hold (ADR-015):
+#
+#   - The program is the file that was checked: `kv_win_pin_program` keeps it open so that
+#     nobody can write to it, move it or put another in its place, and it is started by its
+#     whole path, with no search.
+#   - It inherits nothing: three pipe ends by an explicit list, whatever else in this
+#     process is marked inheritable, and an environment of SystemRoot alone, which Windows
+#     itself needs to load a program and which is asked of the system.
+#   - It runs in a job of its own, which it is in before its first instruction. The job's
+#     end is its end and that of whatever it started: at the deadline, when the run is over,
+#     and when kavach dies. A program that cannot be put in one is not run.
+#
+# Each pipe has a thread that blocks on it, and the caller's waits for the program, as the
+# stdlib's `exec_feed` does (lib/process_win.cyr), whose threads these are: Windows has no
+# poll and no pipe that does not block. The threads allocate nothing.
+
+#ifdef CYRIUS_TARGET_WIN
+include "lib/syscalls.cyr"
+include "lib/process.cyr"
+
+# The kernel32 calls that cyrius's PE backend takes by a number of its own (0xF000 and up,
+# lib/process_win.cyr's header), where the stdlib has no function for one. ⛔ Not system
+# call numbers: there are none on Windows. An enum's members, because the compiler makes the
+# call from the constant and answers -38 for a number it reads from memory.
+enum KvWinCall {
+    KV_WIN_WAIT = 0xF001;               # WaitForSingleObject
+    KV_WIN_EXIT_CODE = 0xF002;          # GetExitCodeProcess
+    KV_WIN_CREATE_PROCESS = 0xF005;     # CreateProcessW
+    KV_WIN_MODULE = 0xF013;             # GetModuleHandleA
+    KV_WIN_PROC = 0xF014;               # GetProcAddress
+    KV_WIN_CREATE_JOB = 0xF040;         # CreateJobObjectW
+    KV_WIN_JOIN_JOB = 0xF041;           # AssignProcessToJobObject
+    KV_WIN_RESUME = 0xF043;             # ResumeThread
+    KV_WIN_SET_JOB = 0xF044;            # SetInformationJobObject
+}
+
+# kernel32 calls with no reroute in the stdlib, resolved once and called with `callptr`, as
+# `_win_feed_calls` does. Two threads that resolve them at once store the same addresses.
+var _kv_win_create_file = 0;
+var _kv_win_file_type = 0;
+var _kv_win_final_path = 0;
+var _kv_win_windows_dir = 0;
+var _kv_win_attrs_init = 0;
+var _kv_win_attrs_set = 0;
+var _kv_win_attrs_drop = 0;
+
+# 1, or 0 when one of them is missing, and then nothing is started.
+fn _kv_win_calls(): i64 {
+    if (_win_feed_calls() == 0) { return 0; }
+    if (_kv_win_attrs_drop != 0) { return 1; }
+    var k32 = syscall(KV_WIN_MODULE, "kernel32.dll");                       # GetModuleHandleA
+    if (k32 == 0) { return 0; }
+    _kv_win_create_file = syscall(KV_WIN_PROC, k32, "CreateFileW");
+    _kv_win_file_type = syscall(KV_WIN_PROC, k32, "GetFileType");
+    _kv_win_final_path = syscall(KV_WIN_PROC, k32, "GetFinalPathNameByHandleW");
+    _kv_win_windows_dir = syscall(KV_WIN_PROC, k32, "GetSystemWindowsDirectoryW");
+    _kv_win_attrs_init = syscall(KV_WIN_PROC, k32, "InitializeProcThreadAttributeList");
+    _kv_win_attrs_set = syscall(KV_WIN_PROC, k32, "UpdateProcThreadAttribute");
+    if (_kv_win_create_file == 0 || _kv_win_file_type == 0 || _kv_win_final_path == 0) { return 0; }
+    if (_kv_win_windows_dir == 0 || _kv_win_attrs_init == 0) { return 0; }
+    if (_kv_win_attrs_set == 0) { return 0; }
+    # The last, which says that all are there.
+    _kv_win_attrs_drop = syscall(KV_WIN_PROC, k32, "DeleteProcThreadAttributeList");
+    if (_kv_win_attrs_drop == 0) { return 0; }
+    return 1;
+}
+
+# ---- the program ----------------------------------------------------------
+
+# 1 when `path` names its file whatever the current directory and drive are: X:\… or X:/…,
+# or \\server\share\… and \\?\….
+fn _kv_win_absolute(path): i64 {
+    var c = load8(path);
+    if (c == 0) { return 0; }
+    var d = load8(path + 1);
+    if (c == 92 && d == 92) { return 1; }
+    if ((c < 65 || c > 90) && (c < 97 || c > 122)) { return 0; }
+    if (d != 58) { return 0; }
+    var e = load8(path + 2);
+    if (e == 92 || e == 47) { return 1; }
+    return 0;
+}
+
+# The `n` UTF-16 units at `w` as UTF-8 and a NUL, in the `cap` bytes at `out`. Returns the
+# bytes before the NUL, or -1 when they do not fit.
+fn _kv_win_narrow(w, n, out, cap): i64 {
+    var o = 0;
+    var i = 0;
+    while (i < n) {
+        if (o + 5 > cap) { return 0 - 1; }                # a character's four bytes and the NUL
+        var cp = _win_wget(w, i);
+        i = i + 1;
+        if (_win_wpair(w, i - 1, n) == 1) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (_win_wget(w, i) - 0xDC00);
+            i = i + 1;
+        }
+        o = _win_put_u8(out, o, cp);
+    }
+    store8(out + o, 0);
+    return o;
+}
+
+# Open the program at `path` to run it again and again, and write its path, UTF-8 and with
+# every link in it followed, into the `cap` bytes at `out`. Returns a handle, or -1 for what
+# is not a whole path to a file that begins as a program does.
+#
+# The handle is what pins it. It shares reading and nothing else, so while it is open no
+# one can open the file to write to it, delete it or rename it, nor rename a folder it is
+# in; and the path written has no link left that could be turned to another file. So the
+# program the path names later is this one.
+#
+# On a file system that cannot tell a path for its handle, as some virtual drives, it is
+# refused.
+fn kv_win_pin_program(path, out, cap): i64 {
+    if (path == 0) { return 0 - 1; }
+    if (_kv_win_absolute(path) == 0 || _kv_win_calls() == 0) { return 0 - 1; }
+    var wide = _win_wide(path);
+    if (wide == 0) { return 0 - 1; }
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING.
+    var h = callptr(_kv_win_create_file, wide, 0x80000000, 1, 0, 3, 0, 0);
+    if (h == 0 - 1 || h == 0) { return 0 - 1; }           # INVALID_HANDLE_VALUE
+    if (_kv_win_is_program(h) == 0) {
+        sys_close(h);
+        return 0 - 1;
+    }
+    # `room` is in UTF-16 units, at most twice Windows' longest path.
+    var room = 32768;
+    var buf = mmap_anon(room * 2);
+    if (buf == 0) {
+        sys_close(h);
+        return 0 - 1;
+    }
+    var n = callptr(_kv_win_final_path, h, buf, room, 0) & 0xFFFFFFFF;
+    var w = buf;
+    var ok = 0;
+    if (n > 0 && n < room) { ok = 1; }
+    if (ok == 1) {
+        # `\\?\C:\…` as `C:\…`, and `\\?\UNC\server\…` as `\\server\…`, as programs expect
+        # their own name; a longer path than MAX_PATH needs the prefix and keeps it.
+        if (n >= 7 && n < 260 && _win_wget(w, 2) == 63 && _win_wget(w, 5) == 58) {
+            w = w + 8;
+            n = n - 4;
+        }
+        elif (n >= 9 && n < 260 && _win_wget(w, 2) == 63 && _win_wget(w, 4) == 85 && _win_wget(w, 7) == 92) {
+            _win_wput(w, 12, 92);
+            w = w + 12;
+            n = n - 6;
+        }
+        if (_kv_win_narrow(w, n, out, cap) < 0) { ok = 0; }
+    }
+    cyr_munmap(buf, room * 2);
+    if (ok == 0) {
+        sys_close(h);
+        return 0 - 1;
+    }
+    return h;
+}
+
+# 1 when handle `h` is a file on a disk that begins with "MZ".
+fn _kv_win_is_program(h): i64 {
+    if ((callptr(_kv_win_file_type, h) & 0xFFFFFFFF) != 1) { return 0; }     # FILE_TYPE_DISK
+    var at = _win_handle_tag(h);
+    if (at == 0 - 1 || (at & 16) != 0) { return 0; }                         # a directory
+    var hdr[8];
+    store64(&hdr, 0);
+    if (sys_read(h, &hdr, 2) != 2) { return 0; }
+    if (load8(&hdr) != 77 || load8(&hdr + 1) != 90) { return 0; }
+    return 1;
+}
+
+# ---- its arguments and environment ----------------------------------------
+
+# `s` as UTF-16 and a NUL, through allocator `a` (`kv_alloc_a`): lib/syscalls_windows.cyr's
+# `_win_wide`, which takes the heap. 0 with no memory.
+fn _kv_win_wide(a, s): i64 {
+    var w = kv_alloc_a(a, strlen(s) * 2 + 2);
+    if (w == 0) { return 0; }
+    var o = 0;
+    var i = 0;
+    while (load8(s + i) != 0) {
+        o = _win_put_char(w, o, s + i);
+        i = i + _win_u8_step(s + i);
+    }
+    _win_wput(w, o, 0);
+    return w;
+}
+
+# The vec `args` as one command line that the program splits into the same arguments again,
+# through allocator `a`: the stdlib's `_win_argv_wline`, which takes the heap. 0 for a
+# program path holding a `"`, a line past Windows' 32,767 units, or no memory.
+fn _kv_win_line(a, args): i64 {
+    var argc = vec_len(args);
+    var total = argc;                                      # the spaces between, and the NUL
+    var i = 0;
+    while (i < argc) {
+        var l = _win_arg_wlen(vec_get(args, i), i == 0);
+        if (l < 0) { return 0; }
+        total = total + l;
+        i = i + 1;
+    }
+    if (total > 32767) { return 0; }
+    var w = kv_alloc_a(a, total * 2);
+    if (w == 0) { return 0; }
+    var o = 0;
+    i = 0;
+    while (i < argc) {
+        if (i > 0) { o = _win_wput(w, o, 32); }
+        o = _win_arg_put(w, o, vec_get(args, i), i == 0);
+        i = i + 1;
+    }
+    _win_wput(w, o, 0);
+    return w;
+}
+
+# Write the environment block `SystemRoot=<the Windows folder>` into the 600 bytes at
+# `block`. The folder is asked of the system, not of kavach's environment. 0, or -1.
+fn _kv_win_env(block): i64 {
+    var name = "SystemRoot=";
+    var o = 0;
+    while (load8(name + o / 2) != 0) { o = _win_wput(block, o, load8(name + o / 2)); }
+    var n = callptr(_kv_win_windows_dir, block + o, 260) & 0xFFFFFFFF;
+    if (n == 0 || n >= 260) { return 0 - 1; }
+    o = o + n * 2;
+    o = _win_wput(block, o, 0);
+    _win_wput(block, o, 0);
+    return 0;
+}
+
+# ---- the run --------------------------------------------------------------
+
+# A job whose end is the end of all in it, and in which a crash ends the program and opens
+# no window: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and _DIE_ON_UNHANDLED_EXCEPTION. A handle,
+# or 0.
+fn _kv_win_job(): i64 {
+    var job = syscall(KV_WIN_CREATE_JOB, 0, 0);                       # CreateJobObjectW
+    if (_win_ok(job) == 0) { return 0; }
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION: 144 bytes, its LimitFlags at 16; class 9.
+    var info[144];
+    memset(&info, 0, 144);
+    store32(&info + 16, 0x2000 | 0x400);
+    if (_win_ok(syscall(KV_WIN_SET_JOB, job, 9, &info, 144)) == 0) {
+        sys_close(job);
+        return 0;
+    }
+    return job;
+}
+
+# Start `app`, a wide path, on the wide command line `line`, with the three handles at
+# `ends` for its stdin, stdout and stderr, and those alone. Fills `pi`, a
+# PROCESS_INFORMATION (24 bytes). Returns the job it is in, or 0 when it is not running.
+fn _kv_win_start(app, line, ends, pi): i64 {
+    var env[600];
+    if (_kv_win_env(&env) != 0) { return 0; }
+    # A PROC_THREAD_ATTRIBUTE_LIST for one attribute: 48 bytes on x64, and the size is asked.
+    var attrs[256];
+    var size[8];
+    store64(&size, 0);
+    callptr(_kv_win_attrs_init, 0, 1, 0, &size);
+    if (load64(&size) <= 0 || load64(&size) > 256) { return 0; }
+    if ((callptr(_kv_win_attrs_init, &attrs, 1, 0, &size) & 0xFFFFFFFF) == 0) { return 0; }
+    # PROC_THREAD_ATTRIBUTE_HANDLE_LIST: what the program inherits, out of all this process
+    # has inheritable at the moment.
+    var job = 0;
+    if ((callptr(_kv_win_attrs_set, &attrs, 0, 0x20002, ends, 24, 0, 0) & 0xFFFFFFFF) != 0) {
+        job = _kv_win_start_with(app, line, ends, &env, &attrs, pi);
+    }
+    callptr(_kv_win_attrs_drop, &attrs);
+    return job;
+}
+
+# `_kv_win_start`'s call, once its attribute list and its environment are made.
+fn _kv_win_start_with(app, line, ends, env, attrs, pi): i64 {
+    var job = _kv_win_job();
+    if (job == 0) { return 0; }
+    # STARTUPINFOEXW: 112 bytes; cb at 0, dwFlags at 60, the handles at 80, 88 and 96, the
+    # attribute list at 104.
+    var si[112];
+    memset(&si, 0, 112);
+    store32(&si, 112);
+    store32(&si + 60, 256);                                # STARTF_USESTDHANDLES
+    memcpy(&si + 80, ends, 24);
+    store64(&si + 104, attrs);
+    memset(pi, 0, 24);
+    var c: i64[10];                                        # CreateProcessW's arguments
+    c[0] = app;                                            # lpApplicationName: no search
+    c[1] = line;                                           # lpCommandLine
+    c[2] = 0;                                              # lpProcessAttributes
+    c[3] = 0;                                              # lpThreadAttributes
+    c[4] = 1;                                              # bInheritHandles, by the list
+    # CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT and
+    # CREATE_NO_WINDOW: a game has no console, and Windows would open one for the program.
+    c[5] = 0x4 | 0x400 | 0x80000 | 0x8000000;              # dwCreationFlags
+    c[6] = env;                                            # lpEnvironment
+    c[7] = 0;                                              # lpCurrentDirectory: kavach's
+    c[8] = &si;                                            # lpStartupInfo
+    c[9] = pi;                                             # lpProcessInformation
+    if ((syscall(KV_WIN_CREATE_PROCESS, &c) & 0xFFFFFFFF) == 0) {
+        sys_close(job);
+        return 0;
+    }
+    # In its job before it runs, or it does not run.
+    var in_job = _win_ok(syscall(KV_WIN_JOIN_JOB, job, load64(pi)));                  # AssignProcessToJobObject
+    if (in_job == 1) { in_job = _win_resumed(syscall(KV_WIN_RESUME, load64(pi + 8))); }   # ResumeThread
+    if (in_job == 1) { return job; }
+    _win_terminate(load64(pi), 1);
+    sys_close(load64(pi + 8));
+    sys_close(load64(pi));
+    sys_close(job);
+    return 0;
+}
+
+# The stdout thread: keep what fits, and at the end of the room close the pipe, so that a
+# program saying more fails at its next write, as one on Linux does (`confine_capture_run`).
+# The state is `_win_feed_start`'s. A pipe this closed is 0 in it.
+fn _kv_win_keep(s): i64 {
+    while (load64(s + 24) < load64(s + 16) && load64(s + 32) == 0) {
+        var room = load64(s + 16) - load64(s + 24);
+        if (room > 65536) { room = 65536; }
+        var r = sys_read(load64(s), load64(s + 8) + load64(s + 24), room);
+        if (r <= 0) { return 0; }
+        store64(s + 24, load64(s + 24) + r);
+    }
+    if (load64(s + 24) >= load64(s + 16)) {
+        sys_close(load64(s));
+        store64(s, 0);
+    }
+    return 0;
+}
+
+# `confine_capture_run` for Windows: runs `c`'s args and fills in its `total`, `exit`,
+# `timed_out`, `err` and `err_len`. Returns the bytes in its buffer, or -1 when nothing ran.
+#
+# `exit` is the program's own exit code, all 32 bits of it, and 137 at the deadline, as
+# there. ⛔ What a capture asks of Linux alone, its policy, rootfs, cgroup, filter,
+# namespaces and capabilities, is not looked at here: the caller refuses it first
+# (`_wasm_windows_refusal`). `env` and `workdir` are not either, since no caller has one, and
+# a capture naming one is refused.
+fn kv_win_capture_run(c): i64 {
+    ConfineCapture_set_total(c, 0 - 1);
+    var args = ConfineCapture_args(c);
+    var buf = ConfineCapture_buf(c);
+    var buflen = ConfineCapture_buflen(c);
+    if (vec_len(args) < 1 || buf == 0 || buflen < 2) { return 0 - 1; }
+    if (ConfineCapture_do_confine(c) != 0 || ConfineCapture_rootfs(c) != 0) { return 0 - 1; }
+    if (ConfineCapture_env(c) != 0 || ConfineCapture_workdir(c) != 0) { return 0 - 1; }
+    # 0 would be kavach's own stdin (`_config_payload_stdin`), and nothing is inherited.
+    if (ConfineCapture_input(c) == 0 || _kv_win_calls() == 0) { return 0 - 1; }
+    if (ConfineCapture_err(c) == 0) { ConfineCapture_set_err(c, backend_capture_buf(CONFINE_ERR_MAX)); }
+    if (ConfineCapture_err(c) == 0) { return 0 - 1; }
+    ConfineCapture_set_err_len(c, 0);
+    var a = ConfineCapture_allocator(c);
+    var app = _kv_win_wide(a, vec_get(args, 0));
+    var line = _kv_win_line(a, args);
+    if (app == 0 || line == 0) { return 0 - 1; }
+
+    # Pipes for stdin, stdout and stderr: the read end, then the write end. Ours is the
+    # write end of the first and the read end of the others; the program's are `ends`.
+    var ip[16];
+    var op[16];
+    var ep[16];
+    if (_win_pipe_pair(&ip, 8) == 0) { return 0 - 1; }
+    if (_win_pipe_pair(&op, 0) == 0) {
+        sys_close(load64(&ip));
+        sys_close(load64(&ip + 8));
+        return 0 - 1;
+    }
+    if (_win_pipe_pair(&ep, 0) == 0) {
+        sys_close(load64(&ip));
+        sys_close(load64(&ip + 8));
+        sys_close(load64(&op));
+        sys_close(load64(&op + 8));
+        return 0 - 1;
+    }
+    var ends[24];
+    store64(&ends, load64(&ip));
+    store64(&ends + 8, load64(&op + 8));
+    store64(&ends + 16, load64(&ep + 8));
+
+    # The threads first, so that no program is started that nothing would feed or read.
+    var inp[_WIN_FEED_STATE];
+    var out[_WIN_FEED_STATE];
+    var err[_WIN_FEED_STATE];
+    memset(&inp, 0, _WIN_FEED_STATE);
+    memset(&out, 0, _WIN_FEED_STATE);
+    memset(&err, 0, _WIN_FEED_STATE);
+    store64(&out, load64(&op));                            # 0 once `_kv_win_keep` has closed it
+    var job = 0;
+    var pi[24];
+    var n = ConfineCapture_input_len(c);
+    if (n < 0) { n = 0; }
+    if (_win_feed_start(&inp, &_win_feed_writer, load64(&ip + 8), ConfineCapture_input(c), n) == 0) {
+        sys_close(load64(&ip + 8));                       # else the thread closes it
+    }
+    elif (_win_feed_start(&out, &_kv_win_keep, load64(&op), buf, buflen - 1) == 1) {
+        if (_win_feed_start(&err, &_win_feed_reader, load64(&ep), ConfineCapture_err(c), CONFINE_ERR_MAX - 1) == 1) {
+            job = _kv_win_start(app, line, &ends, &pi);
+        }
+    }
+    sys_close(load64(&ends));                             # the program's ends are its alone
+    sys_close(load64(&ends + 8));
+    sys_close(load64(&ends + 16));
+
+    var code = 0 - 1;
+    if (job != 0) { code = _kv_win_wait(c, job, load64(&pi)); }
+
+    # The program is over, and so is whatever it had started, so what they wrote is in the
+    # pipes. A thread still blocked on one is let go: a program started beside this one by
+    # somebody else may have inherited the other end, and would hold it open.
+    _win_feed_join(&inp);
+    _win_feed_join(&out);
+    _win_feed_join(&err);
+    if (job != 0) {
+        if (load64(&out) != 0) { _win_feed_rest(&out); }
+        _win_feed_rest(&err);
+        sys_close(load64(&pi + 8));
+        sys_close(load64(&pi));
+        sys_close(job);
+    }
+    if (load64(&out) != 0) { sys_close(load64(&op)); }
+    sys_close(load64(&ep));
+    if (code < 0) { return 0 - 1; }
+    ConfineCapture_set_exit(c, code);
+    ConfineCapture_set_err_len(c, load64(&err + 24));
+    store8(ConfineCapture_err(c) + load64(&err + 24), 0);
+    ConfineCapture_set_total(c, load64(&out + 24));
+    return load64(&out + 24);
+}
+
+# Wait for process `h`, for as long as `c` allows, and end all that is left in its `job`. Its
+# exit code, or -1 when that is not known.
+fn _kv_win_wait(c, job, h): i64 {
+    var ms = 4294967295;                                   # INFINITE
+    if (ConfineCapture_timeout_ms(c) > 0) { ms = _win_ms_dword(ConfineCapture_timeout_ms(c)); }
+    var w = syscall(KV_WIN_WAIT, h, ms) & 4294967295;           # WaitForSingleObject
+    var killed = 0;
+    if (w == 258) { killed = 1; }                          # WAIT_TIMEOUT
+    # Its whole tree, whichever way it ended. 137 is what Linux reports: 128 + SIGKILL.
+    _win_job_kill(job, 137);
+    if (killed == 1) { w = syscall(KV_WIN_WAIT, h, 4294967295) & 4294967295; }
+    ConfineCapture_set_timed_out(c, killed);
+    if (killed == 1) { return 137; }
+    if (w != 0) { return 0 - 1; }
+    var code[8];
+    store64(&code, 0);
+    if ((syscall(KV_WIN_EXIT_CODE, h, &code) & 0xFFFFFFFF) == 0) { return 0 - 1; }     # GetExitCodeProcess
+    return load32(&code) & 0xFFFFFFFF;
+}
+#endif

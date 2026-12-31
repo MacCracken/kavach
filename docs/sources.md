@@ -69,6 +69,24 @@ kernel header references in `src/security.cyr`, ADR-005 and ADR-007).
   no list, and `capsFromNames` refuses a name it does not know; `MaskedPaths` and `ReadonlyPaths` are only cleared for
   logging, and `runsc/boot` does not read them.
 - **wasmtime 50.0.1**: `wasmtime run -W help`, for the option names in `_wasm_append_limits`; each was run.
+- **wasmtime 52.0.1**, run in 3.14.11: `wasmtime compile` and `run --allow-precompiled`, and where the module cache is, for the
+  measurements in the [open issue](development/issues/2026-12-30-modules-that-stay-compiled.md).
+
+## A program on Windows (`src/win_capture.cyr`, 3.14.11)
+
+The Win32 behaviour here is cited as Microsoft documents it (learn.microsoft.com, "Win32 API") and was seen under wine 11.23. None
+of it was measured on Windows.
+
+- **`CreateProcessW`, `STARTUPINFOEXW`, `UpdateProcThreadAttribute`**: PROC_THREAD_ATTRIBUTE_HANDLE_LIST (0x20002) names the
+  handles a child inherits, each of which must be inheritable; EXTENDED_STARTUPINFO_PRESENT, CREATE_UNICODE_ENVIRONMENT,
+  CREATE_SUSPENDED and CREATE_NO_WINDOW; `lpApplicationName` is started with no search. The structure sizes and offsets (112, and 80,
+  88, 96 and 104 in it) are the x64 ones.
+- **Job objects**: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, and nested jobs since
+  Windows 8.
+- **`CreateFileW`'s sharing**: a handle opened with FILE_SHARE_READ alone refuses every later open for writing or deleting, a rename
+  being one, until it is closed.
+- **`GetFinalPathNameByHandleW`**: the path of an open file with its links resolved, after `\\?\`.
+- The pipes, their threads and the command line's quoting are cyrius's own (`lib/process_win.cyr`, `lib/syscalls_windows.cyr`).
 
 ## A caller's `/proc` and `/sys` in a process-path rootfs (`src/confine.cyr`, 3.14.7)
 

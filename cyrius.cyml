@@ -145,3 +145,20 @@ modules = [
     "src/backend_process.cyr",
     "src/spawn.cyr",
 ]
+
+[lib.wasm]
+modules = [
+    "src/util.cyr",
+    "src/error.cyr",
+    "src/sys_error.cyr",
+    "src/security.cyr",
+    "src/backend.cyr",
+    "src/policy.cyr",
+    "src/lifecycle.cyr",
+    "src/scanning_runtime.cyr",
+    "src/cgroup.cyr",
+    "src/confine.cyr",
+    "src/win_capture.cyr",
+    "src/backend_dispatch.cyr",
+    "src/backend_wasm.cyr",
+]

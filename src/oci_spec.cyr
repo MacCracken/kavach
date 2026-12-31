@@ -40,15 +40,18 @@ fn oci_container_id(prefix) {
 # (e.g. 0x01 → \u0001). Returns allocated null-terminated cstr.
 # Protects the audit log + OCI configs against log forgery and JSON
 # injection via control chars / ANSI escape sequences (ADR-005 §C2).
-fn oci_json_escape(s) {
+fn oci_json_escape(s) { return oci_json_escape_a(0, s); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn oci_json_escape_a(a, s) {
     var n = strlen(s);
     # Overflow guard: reject absurd inputs early (see util.cyr checked_mul).
     if (n > 1048576) {
-        var tr = alloc(4);
+        var tr = kv_alloc_a(a, 4);
         memcpy(tr, "...", 4);
         return tr;
     }
-    var dst = alloc(n * 6 + 1);
+    var dst = kv_alloc_a(a, n * 6 + 1);
     var di = 0;
     var hex = "0123456789abcdef";
     var i = 0;

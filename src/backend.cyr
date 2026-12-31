@@ -89,26 +89,65 @@ fn which_exists(name) {
     return 0;
 }
 
-# Look for wasmtime on PATH. Returns path cstr, or 0 if none.
+# The wasmtime a program has named (`wasm_binary_set`, in backend_wasm.cyr), or none. Here,
+# because `backend_is_available` asks. `_wasm_set` is 0 while nobody has named one, 1 while
+# `_WASM_SET_PATH` holds the path of one that was checked, and -1 after one was refused:
+# then there is none, and not the system's in its place.
+#
+# In static storage, as every table kavach keeps (`_kv_tab_row`, util.cyr).
+var _WASM_PATH_MAX = 4096;                   # PATH_MAX, its NUL included
+var _WASM_SET_PATH: i64[512];
+var _wasm_set = 0;
+
+# `$HOME/.cargo/bin/wasmtime`, or 0 where HOME is unset, not absolute or too long. Asked
+# for once: `getenv` answers from the block the process started with, and takes a copy of
+# the heap for each answer. Two threads that ask at once write the same bytes.
+#
+# An absolute one only (3.14.11): a relative path cannot be pinned, and would name
+# whatever the working directory holds.
+var _WASM_HOME_PATH: i64[512];
+var _wasm_home_asked = 0;
+var _wasm_home_there = 0;
+
+fn _wasm_home_path() {
+    if (_wasm_home_asked == 0) {
+        var home = getenv("HOME");
+        var suffix = "/.cargo/bin/wasmtime";
+        if (home != 0 && load8(home) == 47) {
+            var hlen = strlen(home);
+            var slen = strlen(suffix);
+            if (hlen + slen < _WASM_PATH_MAX) {
+                memcpy(&_WASM_HOME_PATH, home, hlen);
+                memcpy(&_WASM_HOME_PATH + hlen, suffix, slen + 1);
+                _wasm_home_there = 1;
+            }
+        }
+        atomic_fence();
+        _wasm_home_asked = 1;
+    }
+    if (_wasm_home_there == 0) { return 0; }
+    return &_WASM_HOME_PATH;
+}
+
+# The wasmtime that modules run on, as a path, or 0 for none: the one the program has named
+# and no other, or else the first there is of /usr/local/bin/wasmtime, /usr/bin/wasmtime
+# and $HOME/.cargo/bin/wasmtime.
+#
+# ⛔ PATH IS NOT LOOKED AT, though through 3.14.10 this comment and the error said it was.
+# wasmtime is the boundary itself, and whoever sets PATH for a program would choose it.
+# ADR-014 weighs that. A program that wants what PATH names can look there and say so with
+# `wasm_binary_set`. On Windows nothing is looked for at all: the program names one.
 fn _wasm_binary_path() {
+    if (_wasm_set == 1) { return &_WASM_SET_PATH; }
+    if (_wasm_set != 0) { return 0; }
+    #ifdef CYRIUS_TARGET_LINUX
     if (kavach_path_exists("/usr/local/bin/wasmtime") == 1) { return "/usr/local/bin/wasmtime"; }
     if (kavach_path_exists("/usr/bin/wasmtime") == 1) { return "/usr/bin/wasmtime"; }
-    # Fall back to a cargo-installed wasmtime under $HOME/.cargo/bin. getenv
-    # ships in the stdlib now (reads /proc/self/environ + allocates) — call it
-    # here at config time only, never post-fork (it is not async-signal-safe).
-    var home = getenv("HOME");
-    if (home != 0) {
-        var suffix = "/.cargo/bin/wasmtime";
-        var hlen = strlen(home);
-        var slen = strlen(suffix);
-        var path = alloc_checked(checked_sum4(hlen, slen, 1, 0));
-        if (path != 0) {
-            memcpy(path, home, hlen);
-            memcpy(path + hlen, suffix, slen);
-            store8(path + hlen + slen, 0);
-            if (kavach_path_exists(path) == 1) { return path; }
-        }
+    var path = _wasm_home_path();
+    if (path != 0) {
+        if (kavach_path_exists(path) == 1) { return path; }
     }
+    #endif
     return 0;
 }
 
@@ -258,9 +297,12 @@ fn backend_attest_reset(nonce, len) {
 
 # Simple failure result: exit 1, no stdout, caller-supplied stderr, zero
 # duration. Replaces the per-backend `_X_error` helpers.
-fn backend_error_result(msg) {
+fn backend_error_result(msg) { return backend_error_result_a(0, msg); }
+
+# The same through allocator `a` (`kv_alloc_a`). `msg` is held, not copied.
+fn backend_error_result_a(a, msg) {
     _backend_diag_only = 1;
-    var r = exec_result_new();
+    var r = exec_result_new_a(a);
     ExecResult_set_diagnostic(r, 1);
     ExecResult_set_exit_code(r, 1);
     ExecResult_set_stdout(r, "");
@@ -272,9 +314,12 @@ fn backend_error_result(msg) {
 
 # Runtime-guard violation result: exit 126 with the first violation's
 # description. Call only when vec_len(violations) > 0.
-fn backend_guard_result(violations) {
+fn backend_guard_result(violations) { return backend_guard_result_a(0, violations); }
+
+# The same through allocator `a` (`kv_alloc_a`). The description is held, not copied.
+fn backend_guard_result_a(a, violations) {
     _backend_diag_only = 1;
-    var r = exec_result_new();
+    var r = exec_result_new_a(a);
     ExecResult_set_diagnostic(r, 1);
     ExecResult_set_exit_code(r, 126);
     var v0 = vec_get(violations, 0);
@@ -333,9 +378,14 @@ fn backend_capture_release(buf, cap) {
 # alternative (reading past the buffer) is not. Centralizing here fixes the
 # off-by-one for all nine capture backends at once.
 fn backend_capture_finish(out_buf, n, out_cap, fail_msg, start_ns, end_ns) {
+    return backend_capture_finish_a(0, out_buf, n, out_cap, fail_msg, start_ns, end_ns);
+}
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn backend_capture_finish_a(a, out_buf, n, out_cap, fail_msg, start_ns, end_ns) {
     # This IS captured payload output, so the gate must see it.
     _backend_diag_only = 0;
-    var r = exec_result_new();
+    var r = exec_result_new_a(a);
     if (n < 0 || out_buf == 0) {
         ExecResult_set_exit_code(r, 1);
         ExecResult_set_stdout(r, "");
@@ -343,7 +393,7 @@ fn backend_capture_finish(out_buf, n, out_cap, fail_msg, start_ns, end_ns) {
     }
     else {
         if (n >= out_cap) { n = out_cap - 1; }
-        var out = alloc(n + 1);
+        var out = kv_alloc_a(a, n + 1);
         memcpy(out, out_buf, n);
         store8(out + n, 0);
         ExecResult_set_exit_code(r, 0);
@@ -377,12 +427,12 @@ fn backend_set_capture_stderr(r) {
 }
 
 # Set `r`'s stderr to a copy of capture `c`'s (3.14.8), which no other capture
-# writes.
+# writes, from the capture's allocator.
 fn backend_set_capture_stderr_of(r, c) {
     var n = ConfineCapture_err_len(c);
     var e = ConfineCapture_err(c);
     if (e == 0) { n = 0; }
-    var p = alloc(n + 1);
+    var p = kv_alloc_a(ConfineCapture_allocator(c), n + 1);
     if (n > 0) { memcpy(p, e, n); }
     store8(p + n, 0);
     exec_result_set_stderr_n(r, p, n);
@@ -393,11 +443,11 @@ fn backend_set_capture_stderr_of(r, c) {
 # over its buffer, then its exit status, its deadline flag and a copy of its stderr,
 # all read from `c`. A capture that failed (`total < 0`) keeps
 # `backend_capture_finish`'s (1, `fail_msg`). Releases `c`'s stderr buffer and not
-# its stdout one, which is the caller's.
+# its stdout one, which is the caller's. The result is from `c`'s allocator (3.14.11).
 fn backend_capture_result(c, fail_msg, start_ns, end_ns) {
     var n = ConfineCapture_total(c);
-    var r = backend_capture_finish(ConfineCapture_buf(c), n, ConfineCapture_buflen(c), fail_msg,
-      start_ns, end_ns);
+    var r = backend_capture_finish_a(ConfineCapture_allocator(c), ConfineCapture_buf(c), n,
+      ConfineCapture_buflen(c), fail_msg, start_ns, end_ns);
     if (r != 0 && n >= 0) {
         ExecResult_set_exit_code(r, ConfineCapture_exit(c));
         ExecResult_set_timed_out(r, ConfineCapture_timed_out(c));
@@ -428,8 +478,12 @@ fn backend_run_capture(args, cfg, out_buf, out_cap) {
 # the run's outcome is then the capture's own, whatever runs on another thread.
 fn backend_run_start(args, cfg, out_buf, out_cap) {
     var tmo = 0;
-    if (cfg != 0) { tmo = SandboxConfig_timeout_ms(cfg); }
-    var c = confine_capture_new(args, 0, 0, 0, 0, out_buf, out_cap, 0, tmo, 0,
+    var a = 0;
+    if (cfg != 0) {
+        tmo = SandboxConfig_timeout_ms(cfg);
+        a = SandboxConfig_allocator(cfg);
+    }
+    var c = confine_capture_new_a(a, args, 0, 0, 0, 0, out_buf, out_cap, 0, tmo, 0,
       _config_payload_stdin(cfg), _config_payload_stdin_len(cfg), 0, 0);
     confine_capture_run(c);
     return c;

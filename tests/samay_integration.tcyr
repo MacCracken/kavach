@@ -11,11 +11,15 @@
 # `[deps].stdlib` entry first reached TRANSITIVELY (async → async_macos → chrono)
 # is marked seen before its top-level `include` is pushed, so chrono is copied to
 # lib/ with no prepend and every `clock_now_ns` / `clock_now_ms` / `dt_now` call
-# site in the auto-prepended deps goes undefined — a hard build stop. This file
-# includes neither src/util.cyr nor src/lifecycle.cyr, so it cannot inherit the
-# include those carry. See src/util.cyr for the full mechanism.
+# site in the auto-prepended deps goes undefined — a hard build stop. Through 3.14.10
+# this file included neither src/util.cyr nor src/lifecycle.cyr, so it could not inherit
+# the include those carry. See src/util.cyr for the full mechanism.
 include "lib/chrono.cyr"
 
+# 3.14.11: a policy takes its memory through `kv_alloc_a`, and its rules are security.cyr's.
+include "src/util.cyr"
+include "src/sys_error.cyr"
+include "src/security.cyr"
 include "src/policy.cyr"
 include "src/samay_bridge.cyr"
 

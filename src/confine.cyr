@@ -101,7 +101,7 @@ fn _spawn_ns_flags(policy, rootfs) {
     # Unprivileged, neither a network nor a mount namespace is obtainable on its
     # own — both require being in a NEW USER namespace, which is how rootless
     # containers get them. As root the user namespace is unnecessary.
-    if (sys_getuid() != 0) { f = f | NS_USER; }
+    if (kv_getuid() != 0) { f = f | NS_USER; }
     return f;
 }
 
@@ -151,10 +151,10 @@ fn _spawn_write_idmaps(uid, gid) {
 
 # 1 when `path` is a directory, not a symlink, on a filesystem of type `magic`.
 fn _spawn_is_fs(path, magic) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var st[144];
     if (kv_lstat(path, &st) != 0) { return 0; }
     if ((load32(&st + STAT_MODE) & 0xF000) != 0x4000) { return 0; }
@@ -169,10 +169,10 @@ fn _spawn_is_fs(path, magic) {
 # kernel locks nosuid, nodev, noexec and the atime flags of every mount it copied,
 # and a remount that drops one reads EPERM, so they are read from the mount itself.
 fn _spawn_locked_flags(path) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var sfs[2176];
     if (sys_statfs(path, &sfs) != 0) { return 0 - 1; }
     var st = load64(&sfs + KAVACH_STATFS_FLAGS);
@@ -192,10 +192,10 @@ fn _spawn_locked_flags(path) {
 # payload is not, and writing to it reads EACCES. A path the kernel does not have is
 # skipped, as runc skips it.
 fn _spawn_readonly(path) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var r = sys_mount(path, path, 0, MS_BIND, 0);
     if (r == 0 - ENOENT) { return 0; }
     if (r == 0 - EINVAL) { r = sys_mount(path, path, 0, MS_REC_BIND, 0); }
@@ -212,10 +212,10 @@ fn _spawn_readonly(path) {
 # is skipped. The caller has checked that /dev/null is a character device, so an
 # ENOENT here is the target's.
 fn _spawn_mask(path) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var st[144];
     var l = kv_lstat(path, &st);
     if (l == 0 - ENOENT) { return 0; }
@@ -250,10 +250,10 @@ fn _spawn_path_under(p, top) {
 # `_spawn_proc_sys_held`, which refuses one that leads to an unguarded procfs. A
 # procfs the caller mounted anywhere else in the rootfs is not found: see ADR-010.
 fn _spawn_guard_proc_sys() {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var has_proc = _spawn_is_fs("proc", KAVACH_PROC_SUPER_MAGIC);
     var has_sys = _spawn_is_fs("sys", KAVACH_SYSFS_MAGIC);
     if (has_proc == 0 && has_sys == 0) { return 0; }
@@ -296,10 +296,10 @@ fn _spawn_guard_proc_sys() {
 # procfs nothing guarded. This follows it, as the payload will: a procfs at `/proc`
 # must have a read-only `/proc/sys`, and a sysfs at `/sys` must be read-only.
 fn _spawn_proc_sys_held() {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var sfs[2176];
     if (sys_statfs("/proc", &sfs) == 0) {
         if ((load64(&sfs + KAVACH_STATFS_TYPE) & 0xFFFFFFFF) == KAVACH_PROC_SUPER_MAGIC) {
@@ -368,10 +368,10 @@ fn _spawn_join(buf, prefix, name) {
 # the new `dev`, for `_spawn_dev_held`, 0 when there is no `dev` to make, or -1
 # when one is there and could not be made, and the payload must not run.
 fn _spawn_own_dev(userns, self_root) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var st[144];
     var l = kv_lstat("dev", &st);
     if (l == 0 - ENOENT) { return 0; }
@@ -455,10 +455,10 @@ fn _spawn_own_dev(userns, self_root) {
 # device id, or 0 when it made none). Returns 0, or -1, and then the payload must
 # not run.
 fn _spawn_dev_held(dev_id) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (dev_id <= 0) { return 0; }
     var st[144];
     if (sys_stat("/dev", &st) != 0) { return 0 - 1; }
@@ -472,10 +472,10 @@ fn _spawn_dev_held(dev_id) {
 # the pivot, where `/` is the rootfs's own bind, so only that mount changes: a `/proc`
 # or `/sys` below keeps what `_spawn_guard_proc_sys` gave it. Returns 0, or -1.
 fn _spawn_readonly_root() {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var f = _spawn_locked_flags("/");
     if (f < 0) { return 0 - 1; }
     if (sys_mount(0, "/", 0, MS_REMOUNT | MS_BIND | MS_RDONLY | f, 0) != 0) { return 0 - 1; }
@@ -515,7 +515,7 @@ fn _spawn_readonly_root() {
 # the rootfs cannot be entered, or -2 when a `/proc` or `/sys` there cannot be guarded.
 fn _spawn_enter_rootfs(rootfs) {
     var userns = 0;
-    if (sys_getuid() != 0) { userns = 1; }
+    if (kv_getuid() != 0) { userns = 1; }
     return _spawn_enter_rootfs_ns(rootfs, userns);
 }
 
@@ -531,10 +531,10 @@ fn _spawn_enter_rootfs_ns(rootfs, userns) {
     # ⚠ The agnos arm returns -1, NOT 0. Returning 0 would report "the payload is confined to
     # `rootfs`" on a platform where nothing of the sort happened — a sandbox that silently is not
     # one. A caller that cannot confine must be told it cannot confine.
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     # Detach propagation, or our mounts leak to the host.
     if (sys_mount(0, "/", 0, MS_REC_PRIVATE, 0) < 0) { return 0 - 1; }
     # "/" is the root already, with nothing above it to leave, and pivot_root reads
@@ -584,12 +584,12 @@ fn _spawn_enter_rootfs_ns(rootfs, userns) {
 fn _spawn_enter_workdir(workdir) {
     if (workdir == 0) { return 0; }
     if (strlen(workdir) == 0) { return 0; }
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     # agnos has no chdir syscall — see _spawn_enter_rootfs. A caller that asked
     # for a workdir must be told it did not get one.
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (syscall(SYS_CHDIR, workdir) < 0) { return 0 - 1; }
     return 0;
     #endif
@@ -616,10 +616,10 @@ fn _spawn_enter_workdir(workdir) {
 #
 # ⛔ LINUX ONLY, like the sequence.
 fn _spawn_bound_capabilities(mask) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var hdr[8];
     var data[24];
     store32(&hdr, KAVACH_CAP_VERSION_3);
@@ -724,10 +724,10 @@ fn _spawn_default_sigpipe() {
 fn _spawn_die_with_parent(ppid) {
     # ⛔ LINUX ONLY: `SYS_PRCTL` is not in the agnos syscall enum, and the one
     # caller, the capture, is compiled out there.
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     syscall(SYS_PRCTL, 1, 9, 0, 0, 0);
     if (sys_getppid() != ppid) { sys_exit(1); }
     return 0;
@@ -936,11 +936,11 @@ fn confine_child_caps(policy, rootfs, cgroup_path, uid, gid, seccomp_info, want_
     # ⚠ FAIL CLOSED, and loudly. Returning 0 here would tell a caller "the child is confined" on a
     # platform where not one primitive ran — a sandbox that is silently not a sandbox, which is the
     # worst failure mode this file has. agnos sandboxing goes through backend_sy_agnos, not here.
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     sys_exit(SPAWN_EXIT_NNP);
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     _spawn_close_inherited(3);
     if (_spawn_cgroup_join(cgroup_path) != 0) { sys_exit(SPAWN_EXIT_CGROUP); }
     if (syscall(SYS_PRCTL, 38, 1, 0, 0, 0) < 0) { sys_exit(SPAWN_EXIT_NNP); }
@@ -1054,7 +1054,7 @@ fn spawn_namespaces_available(flags) {
     # ⛔ LINUX ONLY. This PROBES namespace availability by forking a child; agnos has no fork,
     # no namespaces, and no uid_map. ⚠ Answering 0 ("unavailable") is the honest and SAFE answer —
     # a caller that believes namespaces exist would build a policy it cannot enforce.
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0;
     #endif
     if (flags == 0) { return 1; }
@@ -1062,7 +1062,7 @@ fn spawn_namespaces_available(flags) {
     # reports the UNMAPPED id (nobody), and a uid_map written against that is
     # rejected — the probe would then report "unavailable" on a host that works
     # perfectly. sandbox_spawn reads them in the parent for the same reason.
-    var probe_uid = sys_getuid();
+    var probe_uid = kv_getuid();
     var probe_gid = kv_getgid();
     var pid = kv_fork();
     if (pid < 0) { return 0; }
@@ -1096,7 +1096,7 @@ fn spawn_namespaces_available(flags) {
 fn spawn_seccomp_available() {
     # ⛔ LINUX ONLY — forks a child to test-load a seccomp filter. agnos has neither.
     # ⚠ 0 = "no seccomp here", which is true, and which keeps callers from promising a filter.
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0;
     #endif
     var res_t, res_v = security_create_exec_seccomp_filter();
@@ -1190,6 +1190,15 @@ fn confine_capture_input_env_wd(args, policy, rootfs, cgroup_path, seccomp_info,
 #
 # `err` is an anonymous mapping of CONFINE_ERR_MAX bytes, so it costs the pages the
 # payload's stderr fills, and `confine_capture_release` gives it back.
+#
+# Two that a caller may set or leave (3.14.11):
+#
+#   allocator  where the capture came from (`confine_capture_new_a`), 0 for the heap. The
+#              run's argv and environment blocks are from there, and the result
+#              `backend_capture_result` makes of it.
+#   pin        an fd of the payload's binary that the caller has pinned, which the run
+#              execs in place of pinning argv[0] by its path, or KV_EXEC_BY_PATH. It stays
+#              the caller's to close. Not with a rootfs, whose own files a path names.
 #derive(accessors)
 struct ConfineCapture {
     args;
@@ -1212,14 +1221,23 @@ struct ConfineCapture {
     timed_out;
     err;
     err_len;
+    allocator;
+    pin;
 }
-var CONFINE_CAPTURE_SIZE = 160;
+var CONFINE_CAPTURE_SIZE = 176;
 
 # A capture of what the positional wrappers above have always taken, with `caps` at
 # the default. A caller with a config sets `caps` from `confine_capabilities`.
 fn confine_capture_new(args, policy, rootfs, cgroup_path, seccomp_info, buf, buflen,
   want_ns, timeout_ms, do_confine, input, input_len, env, workdir) {
-    var c = alloc(CONFINE_CAPTURE_SIZE);
+    return confine_capture_new_a(0, args, policy, rootfs, cgroup_path, seccomp_info, buf, buflen,
+      want_ns, timeout_ms, do_confine, input, input_len, env, workdir);
+}
+
+# The same through allocator `a` (`kv_alloc_a`), which the run and its result then use too.
+fn confine_capture_new_a(a, args, policy, rootfs, cgroup_path, seccomp_info, buf, buflen,
+  want_ns, timeout_ms, do_confine, input, input_len, env, workdir) {
+    var c = kv_alloc_a(a, CONFINE_CAPTURE_SIZE);
     ConfineCapture_set_args(c, args);
     ConfineCapture_set_policy(c, policy);
     ConfineCapture_set_rootfs(c, rootfs);
@@ -1240,6 +1258,8 @@ fn confine_capture_new(args, policy, rootfs, cgroup_path, seccomp_info, buf, buf
     ConfineCapture_set_timed_out(c, 0);
     ConfineCapture_set_err(c, 0);
     ConfineCapture_set_err_len(c, 0);
+    ConfineCapture_set_allocator(c, a);
+    ConfineCapture_set_pin(c, KV_EXEC_BY_PATH);
     return c;
 }
 
@@ -1310,7 +1330,7 @@ fn _confine_capture_run(c) {
     # sandboxing goes through backend_sy_agnos, not this file.
     # ⚠ -1, never a fabricated success: a caller must not receive an empty capture buffer and
     # conclude the payload ran and printed nothing.
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
     # **The body is excluded from the agnos build, not merely unreachable on it.**
@@ -1322,7 +1342,7 @@ fn _confine_capture_run(c) {
     # `--agnos` consumer that declares `[deps.kavach]` — including one that never
     # touches this backend. The non-blocking drain added in 3.11.5 is what
     # introduced the reference.
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var argc = vec_len(args);
     if (argc < 1) { return 0 - 1; }
     # No buffer (3.14.7: `backend_capture_buf` answers 0 when it has none) is a
@@ -1336,7 +1356,8 @@ fn _confine_capture_run(c) {
         ConfineCapture_set_err(c, ebuf);
     }
     ConfineCapture_set_err_len(c, 0);
-    var argv = alloc((argc + 1) * 8);
+    var a = ConfineCapture_allocator(c);
+    var argv = kv_alloc_a(a, (argc + 1) * 8);
     var i = 0;
     while (i < argc) {
         store64(argv + i * 8, vec_get(args, i));
@@ -1345,11 +1366,11 @@ fn _confine_capture_run(c) {
     store64(argv + argc * 8, 0);
     # Caller-supplied payload environment, or the empty envp when unset. Built
     # in the PARENT — alloc after fork is unsafe, same rule as the argv above.
-    var envp = kv_envp_from_vec(env);
+    var envp = kv_envp_from_vec_a(a, env);
 
     # Read the ids in the PARENT — inside the new user namespace getuid()
     # reports the mapped id, not the one the map must be written against.
-    var uid = sys_getuid();
+    var uid = kv_getuid();
     var gid = kv_getgid();
     # For `_spawn_die_with_parent`, read before the fork.
     var ppid = sys_getpid();
@@ -1387,13 +1408,21 @@ fn _confine_capture_run(c) {
     }
     # Pinned before fork, so the child execs the binary kavach committed to
     # (ADR-005 §H4). Not with a rootfs: there the path must resolve inside it.
+    # 3.14.11: or by the caller, who then closes it (`ConfineCapture_pin`).
     var pin = KV_EXEC_BY_PATH;
-    if (rootfs == 0) { pin = kv_exec_pin(vec_get(args, 0)); }
+    var own_pin = KV_EXEC_BY_PATH;
+    if (rootfs == 0) {
+        pin = ConfineCapture_pin(c);
+        if (pin < 0) {
+            own_pin = kv_exec_pin(vec_get(args, 0));
+            pin = own_pin;
+        }
+    }
     var pid = kv_fork();
     if (pid < 0) {
         sys_close(rfd); sys_close(wfd); sys_close(erfd); sys_close(ewfd);
         if (in_rfd >= 0) { sys_close(in_rfd); sys_close(in_wfd); }
-        if (pin >= 0) { sys_close(pin); }
+        if (own_pin >= 0) { sys_close(own_pin); }
         return 0 - 1;
     }
     if (pid == 0) {
@@ -1435,7 +1464,7 @@ fn _confine_capture_run(c) {
         # visible to the caller instead of being swallowed into a success.
         sys_exit(127);
     }
-    if (pin >= 0) { sys_close(pin); }
+    if (own_pin >= 0) { sys_close(own_pin); }
     sys_close(wfd);
     sys_close(ewfd);
 
@@ -1611,10 +1640,10 @@ fn _confine_capture_run(c) {
 # Measured, a payload closing its stdio and sleeping under a 1000 ms deadline
 # was still running 6 s later.
 fn _confine_reap(pid, stbuf, killed, deadline) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (killed == 0 && deadline > 0) {
         while (1 == 1) {
             # 0 is still running. Anything else ends the wait: the pid, or an
@@ -1643,7 +1672,7 @@ fn _confine_reap(pid, stbuf, killed, deadline) {
 # process-wide disposition, which is the consumer's. The parent only: the child
 # has forked already, so the payload does not inherit the block.
 fn _confine_sigpipe_hold(mask) {
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var set[8];
     store64(&set, 1 << (SIGPIPE - 1));
     sys_sigprocmask(SIG_BLOCK, &set, mask);
@@ -1657,7 +1686,7 @@ fn _confine_sigpipe_hold(mask) {
 # CLAUDE.md forbids the raw number. A caller that had SIGPIPE blocked keeps
 # whatever is pending, as it would after its own write.
 fn _confine_sigpipe_release(mask, failed) {
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var bit = 1 << (SIGPIPE - 1);
     if (failed == 1 && (load64(mask) & bit) == 0) {
         var set[8];

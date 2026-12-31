@@ -155,9 +155,12 @@ fn ac_num_pats(ac) { return load64(ac + 40); }
 
 # Allocate a hit-position table for `ac`, initialised to -1 (no match).
 # Indexed by pattern id; on a hit, holds the START offset of the first match.
-fn ac_hits_new(ac) {
+fn ac_hits_new(ac) { return ac_hits_new_a(0, ac); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn ac_hits_new_a(a, ac) {
     var np = load64(ac + 40);
-    var h = alloc(np * 8);
+    var h = kv_alloc_a(a, np * 8);
     var i = 0;
     while (i < np) { store64(h + i * 8, 0 - 1); i = i + 1; }
     return h;

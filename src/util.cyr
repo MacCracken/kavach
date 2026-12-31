@@ -42,6 +42,9 @@ include "lib/random.cyr"
 # `cyr_munmap`. `backend.cyr` is in `[lib.confine]`, and nothing put mmap in that sidecar
 # (`check-bundles.py` caught it), so it is here for the same reason.
 include "lib/mmap.cyr"
+# 3.14.11: `kv_exec_capture` waits with the stdlib's process verbs. Once these modules compiled for
+# Windows too, distlib credited them to a named dep and dropped the leaf, as above.
+include "lib/process.cyr"
 
 # ---- tables that outlive the heap they were first asked for in (3.14.10) ----
 #
@@ -73,6 +76,60 @@ fn _kv_tab_seal(tab, cap, n): i64 {
     store64(tab + 16, n);
     atomic_fence();
     return tab;
+}
+
+# ---- memory from an allocator the caller names (3.14.11) -------------------
+#
+# `alloc` gives nothing back, so what a run takes stays for the life of the program: a
+# module that does nothing left 1,424 bytes for each `wasm_exec` and 2,672 for each
+# `sandbox_exec` through 3.14.10, which kiran filed. A config may name an Allocator of cyrius's own kind
+# (`config_allocator`), an arena its caller resets, and a run then takes its blocks from
+# there. ADR-013 says why that and not a `free`. The functions it goes through carry it as
+# their first argument and end in `_a`, as the stdlib's do; 0 is the heap, and what every
+# function without the `_a` passes.
+#
+# ⛔ A REFUSED BLOCK COMES FROM THE HEAP. An arena of a fixed size answers 0 when it is
+# full. Taken for an answer, that would drop an element of a payload's argv, which can be
+# the guest's memory limit, or write through address 0. So nothing here fails that `alloc`
+# would not have: an allocator that is too small costs memory, never a limit.
+#
+# ⛔ ONLY IN THE PARENT. After a fork the child has a copy of the allocator and of whatever
+# lock it holds, maybe taken by a thread the child does not have (`kv_fork`). What runs
+# there keeps to `alloc`, whose lock the fork holds.
+#
+# ⚠ A block from an arena that was reset is not zeroed, as one from `alloc` is.
+fn kv_alloc_a(a, size): i64 {
+    if (a != 0) {
+        var p = alloc_via(a, size);
+        if (p != 0) { return p; }
+    }
+    return alloc(size);
+}
+
+# `alloc_checked` through `a`.
+fn kv_alloc_checked_a(a, size): i64 {
+    if (size < 0) { return 0; }
+    if (size > 67108864) { return 0; }
+    return kv_alloc_a(a, size);
+}
+
+# An empty vec through `a`.
+fn kv_vec_new_a(a): i64 {
+    if (a != 0) {
+        var v = vec_new_a(a);
+        if (v != 0) { return v; }
+    }
+    return vec_new();
+}
+
+# Push onto a vec made by `kv_vec_new_a` with the same `a`. A growth `a` refuses leaves the
+# vec as it was, and is then made on the heap.
+fn kv_vec_push_a(a, v, value): i64 {
+    if (a != 0) {
+        if (vec_push_a(a, v, value) == 0) { return 0; }
+    }
+    vec_push(v, value);
+    return 0;
 }
 
 # ---- portable filesystem-removal shims -----------------------------------
@@ -174,11 +231,22 @@ fn kv_waitpid(pid, status_out, opts): i64 {
 # ⭐ Nothing on agnos consumes the result: all four call sites sit inside Linux-only namespace /
 # seccomp / OCI paths that 3.10.0 already made fail closed. The arm exists so the module compiles.
 fn kv_getgid(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     return sys_getgid();
+    #endif
+}
+
+# kv_getuid() — the caller's user id, or -1 on Windows, which has none (3.14.11). As
+# `kv_getgid`: a shim, so that the name is in no Windows build, and never 0, which is root.
+fn kv_getuid(): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return 0 - 1;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    return sys_getuid();
     #endif
 }
 
@@ -198,10 +266,10 @@ fn kv_getgid(): i64 {
 # So agnos answers -1, the caller returns "no usable state root", and the OCI backend — which is
 # Linux-only by construction — stays refused.
 fn kv_lstat(path, statbuf): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     return sys_lstat(path, statbuf);
     #endif
 }
@@ -232,10 +300,10 @@ fn kv_lstat(path, statbuf): i64 {
 # one. With one thread it is a plain fork. A child here allocates with `alloc` alone, so
 # `lib/alloc.cyr`'s pair is enough; the freelist's `fork_safe` would add a leaf to the confine bundle.
 fn kv_fork(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     alloc_fork_prepare();
     var pid = sys_fork();
     alloc_fork_release();
@@ -247,19 +315,19 @@ fn kv_fork(): i64 {
 # SPECIFIC one. Every call here targets fd 0/1/2 to wire up stdio, and a shim that returned some
 # other descriptor would report success while the child's output went nowhere the parent reads.
 fn kv_dup2(oldfd, newfd): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     return sys_dup2(oldfd, newfd);
     #endif
 }
 
 fn kv_execve(path, argv, envp): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     return sys_execve(path, argv, envp);
     #endif
 }
@@ -285,10 +353,10 @@ var _kv_exec_keep_fd = 0 - 1;
 # pin too. O_CLOEXEC keeps the fd from outliving the exec; kv_exec_pinned
 # handles the one case that needs it to.
 fn kv_exec_pin(path) {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return KV_EXEC_BY_PATH;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (path == 0) { return KV_EXEC_REFUSED; }
     if (load8(path) != 47) { return KV_EXEC_BY_PATH; }   # not '/'
     var fd = file_open(path, 0x200000 | O_CLOEXEC, 0);
@@ -366,10 +434,10 @@ fn _kv_proc_fd_path(fd, buf) {
 # close-on-exec fd is gone, which kv_exec_pinned's dup retry provides, and
 # uutils accepts an interpreter run for a #! file.
 fn _kv_exec_via_proc(fd, argv, envp): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 1;   # no fd exec on agnos (kv_exec_pin execs by path there)
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var path[40];
     _kv_proc_fd_path(fd, &path);
     var sfs[2176];   # STATFS_BUFSZ, the stdlib's statfs buffer contract
@@ -414,10 +482,10 @@ fn _kv_exec_via_proc(fd, argv, envp): i64 {
 # that. A dup has FD_CLOEXEC clear, so the retry lets the interpreter read the
 # same file.
 fn kv_exec_pinned(fd, argv, envp): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     _kv_exec_via_proc(fd, argv, envp);
     var r = sys_execveat(fd, "", argv, envp, AT_EMPTY_PATH);
     if (r == 0 - 2) {
@@ -442,10 +510,10 @@ fn kv_exec_child(pin, path, argv, envp): i64 {
 # difference; switch back if the stdlib grows an fd-exec variant. agnos keeps
 # the stdlib's: it has no fork, and its exec_capture is its own.
 fn kv_exec_capture(args, buf, buflen): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return exec_capture(args, buf, buflen);
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var argc = vec_len(args);
     if (argc < 1) { return 0 - 1; }
     # No buffer (3.14.7: `backend_capture_buf` answers 0 when it has none) is a
@@ -502,10 +570,10 @@ fn kv_exec_capture(args, buf, buflen): i64 {
 }
 
 fn kv_setsid(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - 1;
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     return sys_setsid();
     #endif
 }
@@ -676,13 +744,17 @@ fn file_write_secure(path, buf, len) {
 # open went through raw sys_open until 3.12.6, which on agnos passed the flags
 # as the name length.
 fn file_write_secure_modal(path, buf, len, mode) {
+    # Windows has no such mode to set, and a caller who asked for one must be told.
+    #ifdef CYRIUS_TARGET_WIN
+    return 0 - 1;
+    #endif
     var flags = O_WRONLY | O_CREAT | O_TRUNC | O_EXCL | O_NOFOLLOW;
     var fd = file_open(path, flags, 384);
     if (fd < 0) { return 0 - 1; }
     var n = sys_write(fd, buf, len);
     if (n < 0) { sys_close(fd); return 0 - 1; }
     if (n != len) { sys_close(fd); return 0 - 1; }
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (sys_fchmod(fd, mode) < 0) { sys_close(fd); return 0 - 1; }
     #endif
     sys_close(fd);
@@ -753,14 +825,17 @@ fn rand_uuid_hex() {
 # signal (prefix identifies key type, e.g. 'AKIA****') without leaking
 # the secret content.
 
-fn redact_evidence(text, start, len) {
+fn redact_evidence(text, start, len) { return redact_evidence_a(0, text, start, len); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn redact_evidence_a(a, text, start, len) {
     if (len <= 8) {
-        var mask = alloc(len + 1);
+        var mask = kv_alloc_a(a, len + 1);
         memset(mask, 42, len);
         store8(mask + len, 0);
         return mask;
     }
-    var buf = alloc(13);
+    var buf = kv_alloc_a(a, 13);
     memcpy(buf, text + start, 4);
     memcpy(buf + 4, "****", 4);
     memcpy(buf + 8, text + start + len - 4, 4);
@@ -796,8 +871,11 @@ fn strieq(a, b) {
 # OCI spec generator need it — the OCI spec must emit `process.args` as real
 # argv, not a `/bin/sh -c` string, or any image without a shell (distroless,
 # scratch, a single static binary) cannot run.
-fn _split_command(cmdline) {
-    var args = vec_new();
+fn _split_command(cmdline) { return _split_command_a(0, cmdline); }
+
+# The same through allocator `a` (`kv_alloc_a`).
+fn _split_command_a(a, cmdline) {
+    var args = kv_vec_new_a(a);
     var n = strlen(cmdline);
     var i = 0;
     while (i < n) {
@@ -815,10 +893,10 @@ fn _split_command(cmdline) {
             i = i + 1;
         }
         var len = i - start;
-        var tok = alloc(len + 1);
+        var tok = kv_alloc_a(a, len + 1);
         memcpy(tok, cmdline + start, len);
         store8(tok + len, 0);
-        vec_push(args, tok);
+        kv_vec_push_a(a, args, tok);
     }
     return args;
 }
