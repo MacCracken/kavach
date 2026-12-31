@@ -66,6 +66,13 @@ and not on a real Windows.** What that leaves open: whether wasmtime starts with
 its options are spelled there as on Linux. CI has a job on `windows-latest` that runs the same stand-in on real Windows; it does
 not block until it has been seen to pass, as the native aarch64 job did not at 3.12.8.
 
+**Later that day** (2026-12-31, after 3.14.11 was tagged) the released bundle ran wasmtime 52.0.1's own `wasmtime.exe`, under wine and
+on a real Windows. It starts with that environment and takes the options as on Linux. A module got its input and was heard; an
+endless one was stopped by its fuel, one that wanted 64 MB of memory with 16 allowed was refused, one that opened a file found
+none, one that waited was ended at its deadline with what it had said until then, and one's own exit code came back. A run takes 75 to
+130 ms there, the first one 1.8 s, against some 8 ms on Linux. One thing differs: where the fuel is used up, wasmtime ends with 3 on
+Windows and with 134 on Linux. With that the CI job blocks.
+
 ## Consequences
 
 - kiran, or any program for Windows, consumes `dist/kavach-wasm.cyr`, ships a wasmtime, names it with `wasm_binary_set`, and gives

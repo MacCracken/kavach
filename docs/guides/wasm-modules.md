@@ -96,4 +96,5 @@ is there if wasmtime itself has a fault.
   but its three streams, and that it and all it started end at the deadline, or with the caller
   ([ADR-015](../adr/015-the-wasm-profile-and-windows.md)).
 
-⚠ The Windows half has been run under wine, with a program standing in for wasmtime. No real `wasmtime.exe` was tried.
+wasmtime 52.0.1's `wasmtime.exe` was tried on a real Windows and held all of this. A run takes some 100 ms there, the first one
+longer. A module that has used up its fuel ends with 3, where it is 134 on Linux: any exit code but 0 is a failure.

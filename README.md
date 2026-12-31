@@ -17,7 +17,7 @@ names the one `wasmtime` a program's modules run on, checked once and held open,
 (`config_allocator`) is where a run takes its memory from: after 1,000 runs nothing stays on the heap, where each left 1.4 kB
 through `wasm_exec` and 2.7 kB through `sandbox_exec`. And `dist/kavach-wasm.cyr`, from the new `[lib.wasm]` profile, holds what
 running a module needs and compiles for Windows too. There wasmtime is the whole boundary, a policy asking for more is refused, and
-no real `wasmtime.exe` has been tried yet ([ADR-015](docs/adr/015-the-wasm-profile-and-windows.md),
+wasmtime 52's own `wasmtime.exe` held every limit it was tried on ([ADR-015](docs/adr/015-the-wasm-profile-and-windows.md),
 [guide](docs/guides/wasm-modules.md)). **2491** assertions green on x86-64, **1982** on
 aarch64 under qemu, and **139** of the profile's own under wine.
 

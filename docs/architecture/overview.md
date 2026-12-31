@@ -280,7 +280,7 @@ Each backend is a plug into the dispatch table. To add `<name>`:
 |---|---|---|
 | Linux x86-64 | Supported | The full suite in CI, with seccomp loaded. |
 | Linux aarch64 | Supported (v3.13.0); namespaces and rootfs entry since v3.14.2, through the stdlib's `sys_unshare` and `sys_pivot_root` (`sys_chroot` through v3.14.5) ([ADR-007](../adr/007-syscall-numbers-across-architectures.md)) | The `aarch64 (native)` CI job, blocking since v3.12.9, on GitHub's arm64 runner: 1186 of 1186 with seccomp loaded on the 3.14.0 run. Also cross-built and run under qemu, which refuses user namespaces in its multi-threaded process, so the namespace and rootfs tests run fully only on the native job. |
-| Windows x86-64 | `[lib.wasm]` alone (v3.14.11): `wasm_exec`, with wasmtime as the whole boundary ([ADR-015](../adr/015-the-wasm-profile-and-windows.md)) | `tests/wasm_profile.tcyr` under wine 11.23, with a stand-in for wasmtime, and an informational CI job on `windows-2025`. No real `wasmtime.exe` was run. |
+| Windows x86-64 | `[lib.wasm]` alone (v3.14.11): `wasm_exec`, with wasmtime as the whole boundary ([ADR-015](../adr/015-the-wasm-profile-and-windows.md)) | `tests/wasm_profile.tcyr` under wine 11.23, with a stand-in for wasmtime, and a blocking CI job on `windows-2025`. wasmtime 52.0.1's own `wasmtime.exe` was tried by hand (2026-12-31). |
 | agnos | Builds (`cyrius build --agnos`); the Linux confinement primitives return not-supported | Confinement there is the capability layer's (v3.5.1). |
 
 ## External dependencies

@@ -443,13 +443,11 @@ jobs:
 
   windows-native:
     # `[lib.wasm]` on real Windows (3.14.11), with the test program standing in for wasmtime.
-    # Before this job it had run under wine alone. Informational until it has been seen to
-    # pass, as `aarch64-native` was at 3.12.8: a red one does not fail the workflow, which
-    # gates a release. Make it blocking then, by deleting `continue-on-error`.
+    # Before this job it had run under wine alone. Blocking since it was seen to pass, and a
+    # real wasmtime.exe with it (ADR-015).
     name: Windows (native, the wasm profile)
     needs: aarch64
     runs-on: windows-2025
-    continue-on-error: true
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v8

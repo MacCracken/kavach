@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **CI: the `windows-native` job blocks.** It has passed, and wasmtime 52.0.1's own `wasmtime.exe` was tried with the released
+  bundle on a real Windows: input, fuel, memory, files, the deadline and exit codes ([ADR-015](docs/adr/015-the-wasm-profile-and-windows.md)).
+
 ## [3.14.11] — 2026-12-31
 
 What kiran found writing scripts for its games, in four issues of 2026-12-30, of which three are repaired. A program can name the one

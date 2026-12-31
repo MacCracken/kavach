@@ -127,8 +127,7 @@ release, with the payload's exit status brought out of the guest as 3.14 and 3.1
 - wasmtime's own module cache, which a policy with no landlock rule leaves on (`~/.cache/wasmtime`): it runs native code out of a
   folder kavach does not vouch for (measured in 3.14.11, SECURITY.md). Turning it off costs a compilation for each run, and the
   issue above would take its place. Decide the two together.
-- `[lib.wasm]` with a real `wasmtime.exe` on a real Windows. If it passes there, make the `windows-native` CI job blocking. Something
-  around wasmtime there, an AppContainer or a restricted token, is what landlock is on Linux (ADR-015).
+- Something around wasmtime on Windows: an AppContainer or a restricted token is what landlock is on Linux (ADR-015).
 - `docker rm --force` and `podman rm` after a SY-agnos run have no deadline (`_sy_agnos_remove`): a daemon that does not answer holds the
   caller past `timeout_ms`. Met on 2026-12-31 on a machine whose docker took minutes to remove one, the suite's own
   `sy_agnos_real_docker` waiting with it for 191 s and more. `_sy_agnos_tool` has the deadline it needs.
