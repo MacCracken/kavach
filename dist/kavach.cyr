@@ -14340,7 +14340,12 @@ var _wasm_set_fd = 0 - 1;
 # whatever is opened next.
 var _wasm_set_dev = 0;
 var _wasm_set_ino = 0;
+# When that file was made: seconds, and nanoseconds. Closed and without a name it is gone, and
+# ext4 gives its inode's number to the next file that is made.
+var _wasm_set_born = 0;
+var _wasm_set_born_ns = 0;
 var KAVACH_F_DUPFD_CLOEXEC = 1030;            # fcntl(2); the stdlib does not name it
+var KAVACH_STATX_BTIME = 0x800;               # statx(2)
 
 # Name the wasmtime that every module of this program runs on, by its absolute path: this
 # one, and no other. Returns 0, or -1 when it cannot be used, and then the program has
@@ -14396,6 +14401,7 @@ fn _wasm_binary_set_locked(path): i64 {
     _wasm_set_fd = fd;
     _wasm_set_dev = load64(&st + KV_STAT_DEV);
     _wasm_set_ino = load64(&st + KV_STAT_INO);
+    _wasm_set_born, _wasm_set_born_ns = _wasm_born(fd);
     memcpy(&_WASM_SET_PATH, path, n + 1);
     #endif
     #ifdef CYRIUS_TARGET_WIN
@@ -14411,6 +14417,21 @@ fn _wasm_binary_set_locked(path): i64 {
     return 0;
 }
 
+# When the file open at `fd` was made, or 0 and 0 where the kernel or the file system does not
+# say: then its device and inode have to do.
+fn _wasm_born(fd) {
+    #ifdef CYRIUS_TARGET_LINUX
+    # SAFETY: struct statx is 256 bytes on every architecture, stx_mask its first 4, and
+    # stx_btime 8 bytes of seconds at 80 with 4 of nanoseconds behind them.
+    var sx[256];
+    memset(&sx, 0, 256);
+    if (sys_statx(fd, "", AT_EMPTY_PATH, KAVACH_STATX_BTIME, &sx) == 0) {
+        if ((load32(&sx) & KAVACH_STATX_BTIME) != 0) { return (load64(&sx + 80), load32(&sx + 88)); }
+    }
+    #endif
+    return (0, 0);
+}
+
 # 1 when `_wasm_set_fd` is still the file `wasm_binary_set` opened.
 fn _wasm_set_is_ours(): i64 {
     #ifndef CYRIUS_TARGET_LINUX
@@ -14422,7 +14443,8 @@ fn _wasm_set_is_ours(): i64 {
     if (sys_fstat(_wasm_set_fd, &st) < 0) { return 0; }
     if (load64(&st + KV_STAT_DEV) != _wasm_set_dev) { return 0; }
     if (load64(&st + KV_STAT_INO) != _wasm_set_ino) { return 0; }
-    return 1;
+    var born, ns = _wasm_born(_wasm_set_fd);
+    return born == _wasm_set_born && ns == _wasm_set_born_ns;
     #endif
 }
 

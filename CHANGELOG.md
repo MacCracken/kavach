@@ -31,8 +31,9 @@ A config that names no allocator and a program that names no wasmtime run as the
 - **`wasm_binary_set(path)`**: the wasmtime that modules run on, this one and no other
   ([issue](docs/development/issues/archived/2026-12-30-a-wasmtime-of-the-programs-own.md),
   [ADR-014](docs/adr/014-the-wasmtime-a-program-names.md)). The path is absolute, and the file is checked once and kept open. Each
-  run execs that file, so one put at the path later does not run. A name that is refused (-1) leaves no wasmtime, and not the
-  system's in its place. 0 takes the name back.
+  run execs that file, so one put at the path later does not run, nor does one that has got its descriptor or its inode's number:
+  the time that the file was made is compared as well. A name that is refused (-1) leaves no wasmtime, and not the system's in its
+  place. 0 takes the name back.
 - **`config_allocator(c, a)`, `config_new_a(a)`, `policy_new_a(a)`** and `policy_minimal_a`, `policy_basic_a`, `policy_strict_a`: a
   cyrius Allocator, such as an arena, that a sandbox and its runs take their memory from
   ([ADR-013](docs/adr/013-an-allocator-in-the-config.md)). The WASM, process and noop backends, the gate, the threat assessment and an

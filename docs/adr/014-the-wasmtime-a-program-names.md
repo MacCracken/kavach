@@ -21,7 +21,8 @@ On this backend wasmtime *is* the boundary. Whoever chooses that file chooses wh
   binary (ADR-005 § H4): a regular file with an execute bit. Every other pin is made for one exec. This one is kept, and each run
   gets a descriptor of the same open file, so what runs is what was checked, whatever is put at the path afterwards. Its device
   and inode are compared before each run, because a consumer that closes every descriptor it does not know, as one becoming a
-  daemon does, leaves the number to the next file it opens.
+  daemon does, leaves the number to the next file it opens. The time it was made is compared too: a file that is replaced and
+  closed is gone, and ext4 gives its inode's number to the next one. A file system that keeps no such time leaves the first two.
 - **A refusal leaves none.** After a name that cannot be used, the backend is unavailable until another is given. It does not fall
   back to the system's: the program said which one it trusts, and a different wasmtime is a different boundary.
 - **0 takes the name back.**
